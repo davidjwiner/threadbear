@@ -1902,7 +1902,10 @@ impl PaneRow {
             })
             .when(needs_blank_icon, |s| s.child(div().w(px(16.)).flex_none()))
             .child(body);
-        let row = row.when(self.on_click.is_some(), |s| {
+        // The id gives the row element state, which GPUI's hover needs to
+        // redraw as the pointer comes and goes: without it the highlight only
+        // showed when something else happened to redraw the pane.
+        let row = row.id("row").when(self.on_click.is_some(), |s| {
             s.hover(move |st| st.bg(hover)).cursor_pointer()
         });
         let mut wrapper = div().id(self.id).px(px(OUTER_INSET)).child(row);
