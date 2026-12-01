@@ -124,7 +124,7 @@ Then("the transcript's review line says {string}", async function (this: Threadb
   await this.until(`a review line saying "${words}"`, (d) => d.transcript.rows.some((r) => r.kind === 'labReview' && r.text.includes(words)));
 });
 
-// It folds like the line of work: its answered findings hidden till opened.
+// It folds like the line of work: its findings hidden till opened.
 Then("the transcript's review line is folded", async function (this: ThreadbearWorld) {
   await this.until('a folded review line', (d) => d.transcript.rows.some((r) => r.kind === 'labReview' && r.expanded === false));
 });
@@ -229,19 +229,6 @@ Then('the done card lists nothing as still open', async function (this: Threadbe
   await this.until('nothing still open on the done card', (d) => doneRow(d).includes('loose ends: none'));
 });
 
-// The done card's Archive menu (the inboxGuess experiment): "Didn't need
-// this", "Glad I saw this" or "Not sure", each of which archives with that answer.
-Then('the Archive menu offers {string}', async function (this: ThreadbearWorld, list: string) {
-  const result = String(await this.app.do({ cmd: 'menu-popover' }));
-  assert.match(result, /shown true/, `no menu showing: ${result}`);
-  const shown = JSON.parse(result.slice(result.indexOf('['))) as string[];
-  assert.deepEqual(shown, list.split(' | '));
-});
-
-When('I pick {string} from the Archive menu', async function (this: ThreadbearWorld, title: string) {
-  await this.app.do({ cmd: 'menu-popover', click: title });
-});
-
 // What the runner got with the archive: the verdict, or "" for none.
 Then('the runner was told I archived {string} as {string}', async function (this: ThreadbearWorld, title: string, verdict: string) {
   type Archived = { threadId?: string; verdict?: string | null };
@@ -254,4 +241,20 @@ Then('the runner was told I archived {string} as {string}', async function (this
   const d = await this.app.dump();
   assert.equal(last?.threadId, this.thread(d, title)?.id);
   assert.equal(last?.verdict ?? '', verdict);
+});
+
+// The done card's Archive button, by its label: Archive, or the way back
+// out of Archived on a thread that's already there.
+Then("the done card's button is {string}", async function (this: ThreadbearWorld, label: string) {
+  await this.until('the Done card', (d) => d.composer.card?.[0] === 'Done');
+  const others = ['Archive this thread', 'Unarchive this thread'].filter((l) => l !== label);
+  let seen: string[] = [];
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const labels = JSON.parse(await this.app.do({ cmd: 'labels' })) as { label: string }[];
+    seen = labels.map((control) => control.label);
+    if (seen.includes(label) && !others.some((l) => seen.includes(l))) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.fail(`the done card's button wasn't "${label}": ${seen.filter((l) => l.endsWith('this thread')).join(', ')}`);
 });

@@ -5,7 +5,6 @@
 import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import { fitReview, keepPictureMarkers, reviewImages, reviewInput, reviewDraft, reviewReply, sameDraft, type ReviewInput } from '../reviews.ts';
-import { experimentOn } from '../experiments.ts';
 import type { ImageRef } from '../protocol.ts';
 import type { DesignReview, ReviewDraft, ReviewUserMark } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
@@ -24,8 +23,7 @@ export const reviewsPart = {
   createReview(this: Runner, threadId: string, raw: ReviewInput): { review: DesignReview } {
     const st = this.mustGet(threadId);
     this.checkAccepting();
-    // The agent's marks on its pictures only with the reviewCanvas experiment on.
-    const input = reviewInput(raw, st.rec.cwd, {marks: experimentOn(this.cfg.home, 'reviewCanvas')});
+    const input = reviewInput(raw, st.rec.cwd);
     const id = crypto.randomUUID();
     const dir = path.join(this.store.mediaDir(threadId), 'reviews', id);
     const now = this.isoNow();
@@ -81,7 +79,13 @@ export const reviewsPart = {
     return {review: structuredClone(next)};
   },
 
-  respondReview(this: Runner, threadId: string, reviewId: string, revision: number, raw: ReviewDraft): { review: DesignReview; turnId?: string } {
+  // `queued`: it waits behind the running turn (or anything else holding the
+  // queue), so its user.message comes when its own turn starts. The Mac app
+  // shows it meanwhile as a typed message that queued is shown, a bubble at
+  // the end marked queued that lands when that row comes (outbox.rs). Until
+  // 1 Dec 2026 nothing showed it: the card said Picked and the thread said
+  // nothing for 40 s, a second pick made during the turn the first started.
+  respondReview(this: Runner, threadId: string, reviewId: string, revision: number, raw: ReviewDraft): { review: DesignReview; turnId?: string; queued?: { text: string; images: ImageRef[]; afterSeq: number } } {
     const st = this.mustGet(threadId);
     const review = this.mustReview(st, reviewId);
     // Its pictures kept by their contents, so a retry that names the same
@@ -90,7 +94,7 @@ export const reviewsPart = {
     // A dropped WebSocket response must not send Mike's answer twice.
     if (review.status === 'answered' && sameDraft(review.response, draft)) {
       this.kickQueue(st);
-      return {review: structuredClone(review), turnId: review.replyTurnId};
+      return this.reviewAnswered(st, review, review.replyTurnId);
     }
     this.checkAccepting();
     this.checkReviewRevision(review, revision);
@@ -103,7 +107,33 @@ export const reviewsPart = {
     this.cli(st, { kind: 'stay' });
     this.markDirty(st);
     this.kickQueue(st);
-    return {review: structuredClone(next), turnId};
+    return this.reviewAnswered(st, next, turnId);
+  },
+
+  reviewAnswered(this: Runner, st: ThreadState, review: DesignReview, turnId: string | undefined): { review: DesignReview; turnId?: string; queued?: { text: string; images: ImageRef[]; afterSeq: number } } {
+    // Only behind a turn: one held a moment on an idle thread (its folder's
+    // settings looked at first) isn't waiting for a turn to finish.
+    let waiting = turnId && st.rt.turn ? st.rec.queue.find(q => q.turnId === turnId && q.reviewId === review.id) : undefined;
+    // Its row already written (a start whose turn.started failed, which
+    // goes again reusing it): the thread shows it, so no bubble.
+    if (waiting) {
+      const log = this.store.log(st.rec.id);
+      if (log.read(1, log.lastSeq).some(e => e.type === 'user.message' && e.reviewId === review.id && e.turnId === turnId)) waiting = undefined;
+    }
+    return {
+      review: structuredClone(review), turnId,
+      ...(waiting ? {queued: {text: waiting.text, images: structuredClone(waiting.images), afterSeq: st.rec.lastSeq}} : {}),
+    };
+  },
+
+  // A coordinator decision accepted a message already on its way to the
+  // agent. Save the review's answer without sending a second message.
+  recordReviewReply(this: Runner, threadId: string, reviewId: string, reply: ReviewDraft): void {
+    const st = this.mustGet(threadId);
+    const review = this.mustReview(st, reviewId);
+    if (review.status !== 'pending') return;
+    const draft = reviewDraft(review, reply, true);
+    this.persistReview(st, { ...review, draft, response: draft, status: 'answered', revision: review.revision + 1, updatedAt: this.isoNow() });
   },
 
   cancelReview(this: Runner, threadId: string, reviewId: string, revision: number): {review: DesignReview} {
@@ -125,7 +155,7 @@ export const reviewsPart = {
   supersedeReviews(this: Runner, st: ThreadState, text: string, opts: SendOptions): void {
     if (!fromMike(text, opts)) return;
     for (const review of st.rec.reviews ?? []) {
-      if (review.status !== 'pending') continue;
+      if (review.status !== 'pending' || this.coordinators?.keepsDesignReview(st.rec.id, review.id)) continue;
       this.persistReview(st, {...review, status: 'superseded', revision: review.revision + 1, updatedAt: this.isoNow()});
     }
   },
@@ -329,8 +359,8 @@ export type ReviewsPart = RunnerPart<typeof reviewsPart>;
 // A client from before reply pictures (the frozen Swift app) sends a draft
 // without `images`: the pictures already saved stay, rather than going with
 // their [Picture N] still in the words. `images: []` takes them away. The
-// same for marks, from a client that doesn't draw them (the phone, or the
-// window with the reviewCanvas experiment off).
+// same for marks, from a client that doesn't draw them (the phone, or
+// an older desktop app).
 function withSavedImages(review: DesignReview, raw: ReviewDraft): ReviewDraft {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
   const images = !('images' in raw) && review.draft.images?.length ? {images: review.draft.images} : {};

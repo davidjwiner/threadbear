@@ -189,6 +189,7 @@ for (const mode of MODES) {
         ['accounts.recheck', {}],
         ['accounts.yearToken', { accountId: 'claude-main' }],
         ['accounts.yearToken', { accountId: 'claude-main', runnerId: 'cb921b2447ea', code: 'abcdefgh#ijklmnop' }],
+        ['runners.shareLogins', { runnerId: 'cb921b2447ea', on: true }],
         ['panels.convexKey', { threadId: me.id, panelId: 'x' }],
         ['no.such.method', {}],
       ];
@@ -257,6 +258,8 @@ test("a Full access thread can't make a year-long token, here or on another runn
     for (const params of [{ accountId: 'claude-main' }, { accountId: 'claude-main', runnerId: 'cb921b2447ea', code: 'abcdefgh#ijklmnop' }]) {
       await assert.rejects(c.call('accounts.yearToken', params), /user's to do/);
     }
+    // Nor send this Mac's logins to another runner (login-share.ts).
+    await assert.rejects(c.call('runners.shareLogins', { runnerId: 'cb921b2447ea', on: true }), /user's to do/);
     c.close();
   } finally {
     await server.close();
@@ -850,7 +853,8 @@ test('the process lookup finds a real connection through lsof and ps', async () 
     // The runner's 3 s limit is for live connections; on a loaded Mac lsof
     // alone took longer, so this real lookup gets the suite's patience.
     const lookupMs = PATIENCE_MS;
-    assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs })), 'th9');
+    const { ownThreadMarks: inheritedMarks } = await import('../../src/peer.ts');
+    assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs, own: await inheritedMarks() })), 'th9');
     // Under another process: its parent (this test) is the CLI.
     const up = { threadOfPid: (p: number) => (p === process.pid ? 'th8' : undefined) };
     assert.equal(who(await threadOfSocket(sock, { registry: up, known: () => true, log: nullLogger, lookupMs })), 'th8');
@@ -915,7 +919,7 @@ test('the process lookup names the process on this exact connection, not another
   }
 });
 
-test('the registry names a thread only for a live CLI, and sees a draining runner\'s', async () => {
+test('the registry names a live CLI and accepts only authenticated draining entries', async () => {
   const { ProcessRegistry } = await import('../../src/proc.ts');
   const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'tb-reg-'));
   try {
@@ -928,12 +932,16 @@ test('the registry names a thread only for a live CLI, and sees a draining runne
     const { processInfo } = await import('../../src/proc.ts');
     const lstart = processInfo(process.pid)!.lstart;
     fs.writeFileSync(path.join(dir, 'children-99.json'), JSON.stringify([{ pid: process.pid, command: 'x', startedAt: 'x', lstart, threadId: 'th2' }]));
+    assert.equal(await r.threadOfPid(process.pid), undefined, 'writable files never authorize');
+    r.foreignEntries = async () => [{ pid: process.pid, command: 'x', startedAt: 'x', lstart, threadId: 'th2' }];
     assert.equal(await r.threadOfPid(process.pid), 'th2');
     fs.writeFileSync(path.join(dir, 'children-99.json'), JSON.stringify([{ pid: process.pid, command: 'x', startedAt: 'x', lstart: 'some other start', threadId: 'th2' }]));
-    assert.equal(await r.threadOfPid(process.pid), undefined, 'a recycled pid');
+    r.foreignEntries = async () => [{ pid: process.pid, command: 'x', startedAt: 'x', lstart: 'some other start', threadId: 'th2' }];
+    await assert.rejects(r.threadOfPid(process.pid), /process/);
     // A draining runner's CLI whose start can't be read: no answer, not "not that thread" (finding 175 reviews).
     const { StaleProcess } = await import('../../src/proc.ts');
     fs.writeFileSync(path.join(dir, 'children-99.json'), JSON.stringify([{ pid: 2 ** 22 + 17, command: 'x', startedAt: 'x', lstart, threadId: 'th2' }]));
+    r.foreignEntries = async () => [{ pid: 2 ** 22 + 17, command: 'x', startedAt: 'x', lstart, threadId: 'th2' }];
     await assert.rejects(r.threadOfPid(2 ** 22 + 17), (e) => e instanceof StaleProcess);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1606,6 +1614,8 @@ test('on Windows a connection is placed by the Threadbear jobs its process is in
   assert.deepEqual(await threadOfSocket(sockAt, { ...base, jobsOf: inJobs(job('a')) }), { kind: 'thread', threadId: 'mine' });
   // In another runner's thread's job: turned away.
   await assert.rejects(threadOfSocket(sockAt, { ...base, jobsOf: inJobs(job('c')) }), (e) => e instanceof ForeignPeer);
+  const inheritedKey = 'a'.repeat(64);
+  assert.deepEqual(await threadOfSocket(sockAt, { ...base, jobsOf: inJobs(job('c')), legacyDraining: (id) => id === 'mine', keyOf: () => inheritedKey, envOf: async (pids) => new Map(pids.map((pid) => [pid, `THREADBEAR_THREAD_ID=mine THREADBEAR_THREAD_KEY=${inheritedKey}`])) }), { kind: 'thread', threadId: 'mine' }, 'a legacy draining key still connects at its capped authority');
   // ...unless this runner was started in that job (a dev runner from that thread's shell).
   assert.deepEqual(await threadOfSocket(sockAt, { ...base, jobsOf: inJobs(job('c')), own: { keys: new Set(), ids: new Set(), jobs: new Set([job('c')]) } }), { kind: 'owner' });
   // A dev runner's own thread inside it: that thread.

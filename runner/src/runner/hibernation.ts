@@ -6,7 +6,7 @@ import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { PermissionMode, ReviewFinding, ThreadSummary } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
-import { LATE_CHECKS_MAX, LATE_CHECK_LOST, SAID_MAX, WAKE_SYSTEM, awayFor, hibernateNote, lateCheckPrompt, lateChecksOf, lateNews, lateSleepMs, lateWait, lateWhy, localWhen, readWakeAnswer, topicCheckNews, wakePrompt, type LateWait } from '../wake-when.ts';
+import { LATE_CHECKS_MAX, LATE_CHECK_LOST, SAID_MAX, WAKE_SYSTEM, awayFor, hibernateNote, lateCheckPrompt, lateChecksOf, lateNews, lateSleepMs, lateWait, lateWhy, localWhen, parseWakeTime, readWakeAnswer, topicCheckNews, wakePrompt, type LateWait } from '../wake-when.ts';
 import type { ThreadState } from '../runner.ts';
 import { NO_WAKE_TIME } from './timings.ts';
 import { parseWhen } from '../when.ts';
@@ -49,11 +49,29 @@ export const hibernationPart = {
     const said = params.said.trim();
     if (!said) throw new RpcError(ErrorCode.badParams, 'Say when it should wake.');
     if (said.length > SAID_MAX) throw new RpcError(ErrorCode.badParams, `That's more than ${SAID_MAX} characters.`);
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const by = params.by === 'agent' ? ('agent' as const) : undefined;
+    // Plain time expressions ("tomorrow", "2h", "in 2 hours", "tonight",
+    // "Friday 9am", "at the weekend", …) are worked out locally right away,
+    // so they cost no tokens and still work when every login is out of room
+    // or small-model calls are off. Only topics and fuzzy phrases go to the
+    // model.
+    const local = parseWakeTime(said, this.clock.now());
+    if (local) {
+      if ('error' in local) throw new RpcError(ErrorCode.other, `Couldn't work out when to wake it: ${local.error}`);
+      this.update({ threadId: st.rec.id, snoozedUntil: local.until, noted: true });
+      this.park(st, { kind: 'wordsAsked', said, ...(by ? { by } : {}) });
+      this.park(st, { kind: 'wordsAnswered', said, until: local.until, ...(by ? { by } : {}) });
+      this.markDirty(st);
+      this.emit(st, { type: 'system.note', text: hibernateNote(local, said, timeZone, by) });
+      this.armSnoozeTimer();
+      if (by) this.recheckStarter(st);
+      this.log.info('hibernated in words (local)', { threadId: st.rec.id, until: local.until });
+      return { thread: this.summary(st), ...local };
+    }
     const models = this.models;
     if (!models) throw new RpcError(ErrorCode.other, 'Model calls are off in this runner.');
-    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const gist = this.threadGist(st.rec.id, { recent: 0 });
-    const by = params.by === 'agent' ? ('agent' as const) : undefined;
     // Its agent's own words wake it later (wakeForTopic): kept to the access
     // it had as it wrote them (runner/ceiling.ts).
     if (by) {
@@ -247,7 +265,7 @@ export const hibernationPart = {
   // waiting on another's report could only end as done, in the inbox.
   // `askedBy`: its access when its agent asked to wait (end_turn), if it
   // has more now, as `by` is the less of the two.
-  waitOn(this: Runner, st: ThreadState, waits: WaitFor[], when: string | undefined, askedBy?: Authority): void {
+  waitOn(this: Runner, st: ThreadState, waits: WaitFor[], when: string | undefined, askedBy?: Authority): boolean {
     const { rec } = st;
     const list: { threadId: string; title: string; until?: string }[] = [];
     const skipped: string[] = [];
@@ -269,7 +287,7 @@ export const hibernationPart = {
     }
     if (!list.length) {
       this.emit(st, { type: 'system.note', text: `Not hibernated: none of the threads it was to wait on (${ids.join(', ')}) are here and still going.` });
-      return;
+      return false;
     }
     const now = this.clock.now();
     let until: string | undefined;
@@ -284,7 +302,7 @@ export const hibernationPart = {
     this.update({ threadId: rec.id, snoozedUntil: until, noted: true });
     const by = leastAuthority(askedBy, this.authorityNow(rec.id));
     // Refused only if it has woken already (its time passed meanwhile).
-    if (!this.park(st, { kind: 'waitOn', waits: list.map((x) => ({ ...x, by })) })) return;
+    if (!this.park(st, { kind: 'waitOn', waits: list.map((x) => ({ ...x, by })) })) return false;
     this.markDirty(st);
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const also = skipped.length ? ` (${skipped.join(', ')} isn't a thread here that's still going, so it isn't waited on.)` : '';
@@ -295,6 +313,7 @@ export const hibernationPart = {
     // One waited on for something may have done it already, and had its
     // look before this wait was there to be judged: one more look.
     for (const x of list) if (x.until && this.threads.has(x.threadId)) this.tellActivity({ kind: 'waited-on', threadId: x.threadId });
+    return rec.waitingOn?.some((wait) => !wait.done) ?? false;
   },
 
   // A review of this thread's change has started (runner/lab-review.ts):
@@ -603,7 +622,7 @@ export const hibernationPart = {
   armSnoozeTimer(this: Runner): void {
     this.snoozeTimer?.cancel();
     this.snoozeTimer = undefined;
-    if (this.stopping) return;
+    if (this.stopping || this.draining) return;
     const now = this.clock.now();
     let next = Infinity;
     // A check turn starts a CLI: not while main.ts is still starting (its
@@ -764,7 +783,7 @@ export const hibernationPart = {
     const quiet = agentSnooze && !check && this.quietWake(st);
     // Starting "Woke up" is what gives it the bear in the app (RowContent.isWakeNote).
     // One staying under Hibernating gets the line for that instead (sayScheduled).
-    if (!(quiet && this.scheduled(rec.id))) this.emit(st, { type: 'system.note', text });
+    if (!(quiet && this.hibernatesForSchedule(rec.id))) this.emit(st, { type: 'system.note', text });
     // Already drawn under Hibernating for its schedule (its time passed
     // while a start held the wake), so no move will say it: said here.
     else if (st.rt.waitState === 'scheduled') queueMicrotask(() => this.sayScheduled(st, true));
@@ -810,6 +829,10 @@ export const hibernationPart = {
     // since, it would bring it back unread when its schedule went. Not on
     // a message, which may sit queued or fail to start (the reviews, 25 Nov 2026).
     if (PUT_AWAY_MOVES.has(e.kind)) delete st.rec.quietWake;
+    // Put away with the runner's nudge for an unread shell still queued: it
+    // would run, stale, whenever the thread next came back (the reviews,
+    // 28 Nov 2026).
+    if (this.bucket(st.rec) !== 'inbox') this.withdrawNudge(st);
     return true;
   },
 };

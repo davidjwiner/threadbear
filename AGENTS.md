@@ -27,9 +27,11 @@ landing); one change they ask for by name can be cherry-picked.
 
 - Never read or copy OAuth tokens or Keychain credentials; only spawn the official
   `claude` and `codex` binaries under Mike's own logins. Exception: a login's year-long
-  token (`threadbear-token.json`) goes to that login's CLI, and to Convex only when Mike
-  picks it on a cloud token card (`cloudTokens.useMac`). A Make one cloud token goes only
-  to `boxes:setCloudToken`, never to disk or the log.
+  token (`threadbear-token.json`) goes to that login's CLI, to Convex in the clear only when
+  Mike picks it on a cloud token card (`cloudTokens.useMac`), and to another runner only
+  sealed to that runner's key, when Mike switches on Use this Mac's Claude logins
+  (`login-share.ts`). A Make one cloud token goes only to `boxes:setCloudToken`, never to
+  disk or the log.
 - Never kill processes you didn't start: T3 Code and other threads run the same CLIs.
 - Never restart the live runner (`deploy-runner.sh --now`, `install-runner.sh`,
   `tb restart` on it, `launchctl kickstart`, stopping its node): it ends your turn and
@@ -66,7 +68,8 @@ thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
   `git worktree add`) and gives it back with `--give-back <dir>` once landed. In a shared
   checkout, stage your own paths by name, never `git add -A`.
 - Land through `tb land` in your worktree (`runner/bin/tb` if `tb` isn't found), in the
-  background with the longest timeout. Never push main or merge by hand. If it refuses,
+  background with a 2-hour timeout (7200000 ms: a landing waiting in the queue outlasts
+  30 minutes). Never push main or merge by hand. If it refuses,
   it says what to fix (docs/thread-worktrees.md).
 - On Mike's Hetzner Cloud runner git may push only `cloud/**` branches: push your work as
   `cloud/<topic>` and say so. Landing happens from the main Mac.
@@ -86,7 +89,9 @@ thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
 
 ## Changing behaviour
 
-- Test first for anything non-trivial.
+- Test first for non-trivial logic, protocol/security boundaries, and state machines — skip unit
+  tests for copy/UI tweaks already covered by `features/` or `scenarios.test.ts`. Put new tests
+  in an existing area file and keep helpers narrow (`docs/dev-tools.md`, "Writing runner unit tests").
 - The protocol is the contract: change its file in docs/protocol/ first, then both sides, and keep
   both sides tolerant of unknown fields and event types.
 - Changing a threadbear tool's arguments: keep taking the old ones. A resumed session

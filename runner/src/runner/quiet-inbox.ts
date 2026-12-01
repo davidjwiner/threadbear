@@ -15,6 +15,7 @@ import type { Runner, ThreadState } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { LooseEnd } from '../protocol.ts';
 import { sentByAgent } from '../protocol.ts';
+import { turnVisualOrPinWhy } from './inbox-guess.ts';
 
 export const HELPER_ARCHIVED_NOTE = 'Archived: another thread started this one, and it finished with nothing left for you.';
 
@@ -29,6 +30,7 @@ export const quietInboxPart = {
     if (next || !this.helperNobodyTouched(st)) return;
     const seq = this.looseEndsCard(st);
     if (seq === undefined) return;
+    if (turnVisualOrPinWhy(this, st, seq, '')) return;
     let ends: LooseEnd[];
     try {
       // The done card's own check of this card, if it's going (looseEnds).
@@ -52,7 +54,7 @@ export const quietInboxPart = {
       rt.quietOnceChildrenDone = seq;
       return;
     }
-    if (!this.helperNobodyTouched(st)) return;
+    if (!this.helperNobodyTouched(st) || rec.panelRequest) return;
     this.emit(st, { type: 'system.note', text: HELPER_ARCHIVED_NOTE });
     this.update({ threadId: rec.id, archived: true, archivedBy: 'threadbear', noted: true });
     this.log.info('quiet inbox: archived a finished helper thread', { threadId: rec.id, startedBy: rec.startedBy?.threadId });
@@ -62,9 +64,13 @@ export const quietInboxPart = {
   // with: never written in (answering its card counts), starred, or taken
   // back out of the archive. A tool's, a schedule's or the librarian's is
   // often the thing he wants to read, and has no thread holding its result.
+  // So is one he asked for as its own thread (`detached`, create_thread's
+  // nested: false): it isn't part of the starter's work, and the reply is
+  // often the answer he wanted. 26 Nov 2026: the daily brief's perpetual
+  // spinach lookup was archived before he saw where to buy it.
   helperNobodyTouched(this: Runner, st: ThreadState): boolean {
     const { rec } = st;
-    if (rec.startedBy?.kind !== 'thread' || rec.starredAt || rec.keptOut || rec.reviewOf) return false;
+    if (rec.startedBy?.kind !== 'thread' || rec.detached || rec.starredAt || rec.keptOut || rec.reviewOf) return false;
     // Its first message is its starter's brief, whatever it looks like (`tb
     // new` from an agent's shell has no "Sent by the agent" line, so
     // rec.asked can't be trusted for it). Anything of Mike's after that

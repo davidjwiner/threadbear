@@ -19,7 +19,8 @@ type ProviderInfo = {
   loginCommand: string  // run in a Terminal to sign a login in ("claude auth login")
   effort: "claude" | "codex" | "none" // which effort levels it offers: Claude's,
                         // those plus Codex's ultra, or none of Threadbear's own
-                        // (Grok: "codex", each model's effortLevels narrowing it)
+                        // (Grok: "codex"; Antigravity and OpenCode: "claude",
+                        // each model's effortLevels narrowing it)
   autoMode: "classifier" | "asks"     // Auto: a classifier judges each action, or
                         // it behaves like Ask (Codex)
   rewind: boolean       // can go back to an earlier message
@@ -48,8 +49,8 @@ type Account = {
   plan?: string         // "Max", "Team", "Pro Lite"
   note?: string         // Mike's own note for the account ("Convex work only")
   usage?: AccountUsage  // absent when nothing is known (and from older runners)
-  signedOut?: boolean   // Claude: no turn can run on it until someone signs it
-                        // in again (see "Signed out" under Pools). Pools skip it
+  signedOut?: boolean   // Claude or Codex: no turn can run on it until someone
+                        // signs it in again (see "Signed out" under Pools). Pools skip it
   loginEndsAt?: string  // Claude: when this sign-in ends and can't be renewed
                         // (28 days after signing in, from Claude Code 2.1.325).
                         // Clients warn a few days ahead
@@ -68,6 +69,19 @@ type Account = {
                         // isn't coming). Pools and the default account skip
                         // it; clients say "Plan ended", and offer no sign-in
                         // or reset for it
+  resetHint?: ResetHint // a usage reset worth using now (Pools, "Telling Mike
+                        // about resets"). Worked out by the runner alone, so
+                        // every client draws the same; absent when there's
+                        // nothing to say
+}
+
+type ResetHint = {
+  why: "out" | "expiring" // out: blocked, or under 1% in its 5-hour or weekly
+                        // window. expiring: the soonest reset expires within 3
+                        // days and the week is under 70% left. An unknown why
+                        // is drawn as out
+  available: number     // resets left, at least 1
+  nextExpiresAt?: string // when the soonest expires
 }
 
 // "ultra" is Codex's multi-agent level. Claude never offers it.
@@ -99,9 +113,11 @@ type AccountUsage = {
                         // there's no live reading since
   blocked?: boolean     // the provider says this login is at its limit
   notice?: string       // Token Stats' own note ("64,390 credits · 2 limit resets available")
-  resets?: { available: number, nextExpiresAt?: string } // Codex: the usage
-                        // resets it has left, from its last read (Pools,
-                        // "Usage resets"); left out once the soonest has expired
+  resets?: { available: number, nextExpiresAt?: string, readAt?: string }
+                        // Codex: the usage resets it has left, from the newest
+                        // read of them on any runner (Pools, "Usage resets");
+                        // readAt is when that read was. Left out once the
+                        // soonest has expired
 }
 
 type CliStatus = {
@@ -207,6 +223,9 @@ type ThreadSummary = {
                         // what this thread landed (wait_for_app_restart);
                         // only while snoozedUntil is set. With an unfinished
                         // waitingOn, the sidebar puts it under Running.
+  awaitingRuns?: true   // hibernating until GitHub workflow runs finish
+                        // (end_turn's waitForRuns); only while snoozedUntil
+                        // is set. Under Running as "Until its GitHub workflows finish".
   awaitingApp?: { commit?, short? } // waiting to hear the app restarted onto
                         // a build with this commit (wait_for_app_restart),
                         // hibernating or not, and under a day old; {} when
@@ -233,15 +252,16 @@ type ThreadSummary = {
                         // while archivedAt is set (Who archived a thread)
   archiveVerdict?: "worked" | "didntWork" | "notNeeded" | "didntNeedToSee" | "gladISaw" | "notSure" // how it went, Mike's
                         // pick from the done card's Archive menu
-  quietlyArchived?: { at: string, why: string } // archived by the quiet
-                        // inbox for Mike's own threads (experiment
-                        // quietInboxMine): when, and the strong model's one
-                        // line on why he didn't need to see it. Only while
-                        // archivedAt is set and archivedBy is "threadbear"
-                        // (threads.md, "Inbox guess")
+  quietlyArchived?: { at: string, why: string } // archived by Quiet inbox
+                        // for your own threads (Settings.quietInbox): when,
+                        // and the strong model's one line on why you didn't
+                        // need to see it. Only while archivedAt is set and
+                        // archivedBy is "threadbear" (threads.md, "Inbox guess")
   coordinatorProjectId?: string // Optional project coordinator. Nonempty project id;
-                        // shown under Coordinators before Starred, even asleep.
-                        // Archived still wins. Missing or malformed: ordinary thread.
+                        // identifies the project home to open on desktop. Sorts
+                        // through the ordinary sections (Hibernating when idle,
+                        // Inbox when needing the user, Starred when starred).
+                        // Missing or malformed: ordinary thread.
                         // Mirrored in thread/index rows from backend API 102.
                         // No registry on another Mac is required to show its row.
                         // Reading leaves open questions waiting; replying uses
@@ -325,7 +345,10 @@ type Action = {
   url?: string          // kind "url": an http or https page (normalised). The
                         // client opens it itself, on the device it was pressed
                         // on: no RPC, nothing in the transcript. The phone
-                        // gets these through Sync (`links`) An older
+                        // gets these through Sync (`links`) for active
+                        // (unarchived) threads; archived threads omit them so
+                        // listing the den never kicks off folder patch reads.
+                        // An older
                         // client reads the unknown kind as a command and
                         // calls `actions.run`, which opens it on the runner's
                         // Mac and answers `{ ok: true, durationMs }`
@@ -468,9 +491,6 @@ type Project = {
   stateUpdatedAt?: string
   archived?: boolean
   icon?: ProjectIcon    // absent until the librarian has found or picked one
-  parentId?: string     // the project it's a part of (see Projects,
-                        // "Parts"); absent for a project of its own, and
-                        // from a runner before parts
   threadCount: number   // threads in it, put away ones included
   lastActivityAt?: string // its newest thread's lastActivityAt
 }
@@ -719,6 +739,11 @@ type Settings = {
                         // about to go unused (runner/src/spare-week.ts);
                         // runner.json spareWeek, on unless false. Absent
                         // from an older runner: clients show no switch
+  quietInbox?: boolean  // archive your own finished threads when a strong
+                        // model judges you didn't need to read the reply
+                        // (runner/src/runner/inbox-guess.ts); runner.json
+                        // quietInbox, off unless true. Absent from an older
+                        // runner: clients show no switch
   fullSync: boolean     // full sync, as runner.json's sync.full says; it
                         // takes effect when the runner next starts
                         // (docs/convex-backend.md, "Full sync"; `tb settings full on|off`)

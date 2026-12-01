@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { nullLogger } from '../../src/log.ts';
 import { coalesce, snapshotOwners, threadOfSocket } from '../../src/peer.ts';
 import { ProcessRegistry, StaleProcess, processInfo, startedAt } from '../../src/proc.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import path from 'node:path';
 import { HELPER_SCRIPT, Win32Helper, parseProcesses, parseSnapshot, powershellPath, winAddress } from '../../src/win32-helper.ts';
 import fs from 'node:fs';
@@ -41,9 +41,13 @@ test('the helper answers each question by its id, keeps running, and says why wh
   }
 });
 
+// Only the warm limit is short: a new node can take seconds to start on a
+// loaded machine (bruce, 26 Nov), so each new helper's first answer gets
+// PATIENCE_MS, and a ping warms the first one before the hang.
 test("a question it doesn't answer in time fails, and the next one gets a new helper", async () => {
-  const h = standIn(300);
+  const h = standIn(300, PATIENCE_MS);
   try {
+    assert.equal(await h.ask('ping'), 'pong');
     await assert.rejects(h.ask('hang'), /in time/);
     assert.equal(await h.ask('ping'), 'pong');
   } finally {
@@ -67,6 +71,39 @@ test('a new helper gets longer for its first answer than for the ones after', as
 test("a helper that can't start fails the question rather than hanging it", async () => {
   const h = new Win32Helper({ command: '/nowhere/powershell.exe', args: [], timeoutMs: 5000 });
   await assert.rejects(h.ask('ping'), /couldn't start|exited/);
+});
+
+// PowerShell dying leaves a question's write with nowhere to go (EPIPE).
+// That has to be caught on the pipe: an uncaught EPIPE restarts the runner.
+// The first question is bigger than a pipe buffer, and that helper exits
+// without reading it. The next one has to be answered: it only starts once
+// the first has exited, so a late EPIPE from the dead pipe shows up first.
+test('a question written to a helper that has already gone is not an uncaught EPIPE', async () => {
+  const mark = path.join(tmpDir(), 'gone');
+  const script = `
+    const fs = require('fs');
+    const mark = ${JSON.stringify(mark)};
+    if (!fs.existsSync(mark)) { fs.writeFileSync(mark, '1'); process.exit(0); }
+    const rl = require('readline').createInterface({ input: process.stdin });
+    rl.on('line', (l) => {
+      const r = JSON.parse(l);
+      console.log(JSON.stringify({ id: r.id, ok: true, result: 'pong' }));
+    });
+  `;
+  const crashes: string[] = [];
+  const trap = (e: NodeJS.ErrnoException) => {
+    crashes.push(e?.code ?? String(e));
+  };
+  process.on('uncaughtException', trap);
+  const h = new Win32Helper({ command: process.execPath, args: ['-e', script], timeoutMs: 5000, startTimeoutMs: PATIENCE_MS });
+  try {
+    await assert.rejects(h.ask('ping', { pad: 'x'.repeat(1_000_000) }), /exited/);
+    assert.equal(await h.ask('ping'), 'pong');
+    assert.deepEqual(crashes, []);
+  } finally {
+    process.off('uncaughtException', trap);
+    h.stop();
+  }
 });
 
 test('its text answers parse, and odd lines are dropped', () => {

@@ -71,6 +71,24 @@ pub struct Account {
     /// itself never comes to the app.
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub year_token: Option<YearToken>,
+    /// A usage reset worth using now, as the runner works it out
+    /// (docs/protocol/settings.md, "Telling Mike about resets"): the Usage
+    /// row, the Usage button and the login lists draw it (reset_hint.rs).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub reset_hint: Option<ResetHint>,
+}
+
+/// `Account.resetHint`: why ("out" or "expiring"), how many resets are
+/// left, and when the soonest expires.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResetHint {
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub why: String,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub available: u64,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub next_expires_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -116,6 +134,9 @@ pub struct Pool {
     pub title: String,
     #[serde(default, deserialize_with = "crate::wire::list")]
     pub account_ids: Vec<String>,
+    /// Per-login overrides; missing means backup for Grok and OpenCode.
+    #[serde(default, deserialize_with = "crate::wire::map")]
+    pub backup: HashMap<String, bool>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub icon: Option<String>,
     /// Folders whose threads start in this pool (`Pools.forFolder`).
@@ -264,11 +285,16 @@ impl RunnerLogins {
         if self.provider(provider).and_then(|p| p.effort.as_deref()) == Some("none") {
             return Vec::new();
         }
-        if let Some(choice) = model
-            .and_then(|m| choice_for(m, choices))
-            .filter(|c| !c.effort_levels.is_empty())
-        {
-            return choice.effort_levels.clone();
+        if let Some(choice) = model.and_then(|m| choice_for(m, choices)) {
+            if !choice.effort_levels.is_empty() {
+                return choice.effort_levels.clone();
+            }
+            // When the login's model list reports effortLevels, a model that
+            // omits them (Haiku 4.5, an OpenCode model with no thinking option)
+            // takes no effort level.
+            if choices.iter().any(|c| !c.effort_levels.is_empty()) {
+                return Vec::new();
+            }
         }
         match self.provider(provider).and_then(|p| p.effort.as_deref()) {
             Some("none") => Vec::new(),
@@ -321,9 +347,45 @@ impl RunnerLogins {
         }
     }
 
+    /// `replace_account` for an answer that may be another runner's login:
+    /// only where this list has the same login, the same id, provider and
+    /// email, as the same id on another runner can be another login.
+    pub fn replace_same_login(&mut self, account: &Value) {
+        for a in accounts_from(&Value::Array(vec![account.clone()])) {
+            let email = a.email.as_deref().map(str::to_lowercase);
+            if let Some(slot) = self.accounts.iter_mut().find(|x| {
+                x.id == a.id
+                    && x.provider_id() == a.provider_id()
+                    && email.is_some()
+                    && x.email.as_deref().map(str::to_lowercase) == email
+            }) {
+                *slot = a;
+            }
+        }
+    }
+
     /// `pools.updated`: the pools, which replace the ones from `hello`.
     pub fn set_pools(&mut self, pools: &Value) {
         self.pools = pools_from(pools);
+    }
+
+    /// `settings.get` / `settings.update` / `settings.updated`: keeps
+    /// `defaults.cwd` current when the default folder changes (including from
+    /// `tb rpc settings.update`) without restarting the app (#78). Returns true
+    /// when `defaults.cwd` changed.
+    pub fn apply_settings(&mut self, settings: &Value) -> bool {
+        let Some(cwd) = settings["defaultCwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if self.defaults.cwd == cwd {
+            return false;
+        }
+        self.defaults.cwd = cwd.to_owned();
+        true
     }
 
     pub fn account(&self, id: &str) -> Option<&Account> {
@@ -338,6 +400,59 @@ impl RunnerLogins {
     /// runner's to pick unless the thread is pinned (ThreadSettings.usesPools).
     pub fn uses_pools(&self) -> bool {
         !self.pools.is_empty()
+    }
+
+    /// The logins not belonging to any pool.
+    pub fn unpooled_accounts(&self) -> Vec<&Account> {
+        crate::new_thread::unpooled_logins(&self.pools, &self.accounts, None)
+    }
+
+    /// Whether `account_id` is a known login that doesn't belong to any pool.
+    pub fn is_unpooled(&self, account_id: &str) -> bool {
+        self.uses_pools()
+            && self.account(account_id).is_some()
+            && !self
+                .pools
+                .iter()
+                .any(|p| p.account_ids.iter().any(|id| id == account_id))
+    }
+}
+
+/// Sentinel pool column for the "No pool" tab when pools are in use and at
+/// least one login isn't in any pool.
+pub const UNPOOLED_COLUMN: &str = "@unpooled";
+
+/// Synthetic provider id for the left rail's Starred tab, which lists starred
+/// models across every provider available in the active pool (or runner).
+pub const STARRED_PROVIDER: &str = "@starred";
+
+/// Canonical key for a starred model in user preferences: `"<provider>:<id>"`.
+/// Empty provider ids normalize to `"claude"`, matching `Account::provider_id`.
+pub fn starred_model_key(provider: &str, id: &str) -> String {
+    let provider = if provider.is_empty() {
+        "claude"
+    } else {
+        provider
+    };
+    format!("{provider}:{id}")
+}
+
+/// Whether `(provider, id)` is present in `starred`.
+pub fn is_model_starred(starred: &[String], provider: &str, id: &str) -> bool {
+    let key = starred_model_key(provider, id);
+    starred.iter().any(|k| k == &key)
+}
+
+/// Toggles `(provider, id)` in `starred`, appending newly starred models so
+/// their order stays stable. Returns `true` when the model is now starred.
+pub fn toggle_starred_model(starred: &mut Vec<String>, provider: &str, id: &str) -> bool {
+    let key = starred_model_key(provider, id);
+    if let Some(pos) = starred.iter().position(|k| k == &key) {
+        starred.remove(pos);
+        false
+    } else {
+        starred.push(key);
+        true
     }
 }
 
@@ -384,6 +499,7 @@ pub fn provider_title(id: &str) -> String {
         "claude" | "" => "Claude".to_owned(),
         "codex" => "Codex".to_owned(),
         "opencode" => "OpenCode".to_owned(),
+        "antigravity" => "Gemini".to_owned(),
         other => {
             let mut chars = other.chars();
             chars
@@ -418,6 +534,13 @@ pub struct PickerSection {
     pub provider: String,
     pub title: Option<String>,
     pub rows: Vec<PickerRow>,
+}
+
+/// One model row in the Starred tab, paired with the provider it belongs to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StarredPickerRow {
+    pub provider: String,
+    pub row: PickerRow,
 }
 
 /// ComposerChips.choice: the picker row an id belongs to.
@@ -564,6 +687,7 @@ pub fn effort_levels(model: Option<&str>, choices: &[ModelChoice], provider: &st
     };
     match model.and_then(|m| choice_for(m, choices)) {
         Some(choice) if !choice.effort_levels.is_empty() => choice.effort_levels.clone(),
+        Some(_) if choices.iter().any(|c| !c.effort_levels.is_empty()) => Vec::new(),
         _ => provider_levels(),
     }
 }
@@ -817,12 +941,26 @@ impl<'a> ChipSettings<'a> {
         )
     }
 
-    fn pool_provider_rows(&self, shown: &Pool, provider: &str, query: &str) -> Vec<PickerRow> {
-        let own = self.pool().is_some_and(|p| p.id == shown.id) && provider == self.provider;
+    /// Whether pools are in use and at least one login isn't in any pool.
+    pub fn has_unpooled(&self) -> bool {
+        self.uses_pools() && !self.logins.unpooled_accounts().is_empty()
+    }
+
+    /// Whether this thread is pinned (no pool) to a login that isn't in any pool.
+    pub fn is_pinned_to_unpooled(&self) -> bool {
+        self.uses_pools() && self.pool().is_none() && self.logins.is_unpooled(&self.account)
+    }
+
+    fn group_provider_rows(
+        &self,
+        own: bool,
+        logins: &[&Account],
+        provider: &str,
+        query: &str,
+    ) -> Vec<PickerRow> {
         // The login whose list it shows: the thread's own, else (or
         // when its own lists none, signed out or not yet asked) the
-        // first of the pool's that lists models.
-        let logins = crate::new_thread::pool_logins(shown, &self.logins.accounts, Some(provider));
+        // first of the group's that lists models.
         let listing = logins
             .iter()
             .find(|a| !a.models.is_empty())
@@ -863,13 +1001,30 @@ impl<'a> ChipSettings<'a> {
         }
     }
 
+    fn pool_provider_rows(&self, shown: &Pool, provider: &str, query: &str) -> Vec<PickerRow> {
+        let own = self.pool().is_some_and(|p| p.id == shown.id) && provider == self.provider;
+        let logins = crate::new_thread::pool_logins(shown, &self.logins.accounts, Some(provider));
+        self.group_provider_rows(own, &logins, provider, query)
+    }
+
+    fn unpooled_provider_rows(&self, provider: &str, query: &str) -> Vec<PickerRow> {
+        let own = self.is_pinned_to_unpooled() && provider == self.provider;
+        let logins = crate::new_thread::unpooled_logins(
+            &self.logins.pools,
+            &self.logins.accounts,
+            Some(provider),
+        );
+        self.group_provider_rows(own, &logins, provider, query)
+    }
+
     /// A column's models (ThreadSettings.sections). Without pools a column
-    /// is one provider. A pool lists each of its providers' models, under
-    /// the provider's name when it has more than one: a pool of Claude,
-    /// Codex and OpenCode logins showed only Claude's until 20 Nov, so
-    /// OpenCode's Gemini models were nowhere. The default and the tick are
-    /// only for the thread's own pool and provider. Any other column (the
-    /// pinned one) is the thread's own login's list.
+    /// is one provider. A pool (or `UNPOOLED_COLUMN`) lists each of its
+    /// providers' models, under the provider's name when it has more than one:
+    /// a pool of Claude, Codex and OpenCode logins showed only Claude's until
+    /// 20 Nov, so OpenCode's Gemini models were nowhere. The default and the
+    /// tick are only for the thread's own pool (or unpooled login) and
+    /// provider. Any other column (the pinned one) is the thread's own login's
+    /// list.
     pub fn sections(&self, column: &str, query: &str) -> Vec<PickerSection> {
         if !self.uses_pools() {
             return vec![PickerSection {
@@ -877,6 +1032,25 @@ impl<'a> ChipSettings<'a> {
                 title: None,
                 rows: self.rows(column, query),
             }];
+        }
+        if column == UNPOOLED_COLUMN {
+            let providers =
+                crate::new_thread::unpooled_providers(&self.logins.pools, &self.logins.accounts);
+            let many = providers.len() > 1;
+            return providers
+                .into_iter()
+                .filter_map(|provider| {
+                    let rows = self.unpooled_provider_rows(&provider, query);
+                    if rows.is_empty() {
+                        return None;
+                    }
+                    Some(PickerSection {
+                        title: many.then(|| self.logins.provider_title(&provider)),
+                        provider,
+                        rows,
+                    })
+                })
+                .collect();
         }
         let Some(shown) = self.logins.pool(column) else {
             return vec![PickerSection {
@@ -906,22 +1080,32 @@ impl<'a> ChipSettings<'a> {
     }
 
     /// The pool column the picker shows when pools are in use: `picked` when
-    /// it names an existing pool (or `pinned_column` on a pinned thread),
-    /// otherwise the thread's own pool (or `pinned_column` when pinned).
+    /// it names an existing pool, `UNPOOLED_COLUMN` when unpooled logins exist,
+    /// or `pinned_column` on a thread pinned to a pooled login; otherwise the
+    /// thread's own pool, `UNPOOLED_COLUMN` when pinned to an unpooled login,
+    /// or `pinned_column` when pinned to a pooled login.
     pub fn resolve_picker_pool(&self, picked: Option<&str>, pinned_column: &str) -> String {
         if let Some(pool) = picked {
-            if (pool == pinned_column && self.pool().is_none()) || self.logins.pool(pool).is_some()
+            if (pool == UNPOOLED_COLUMN && self.has_unpooled())
+                || (pool == pinned_column && self.pool().is_none() && !self.is_pinned_to_unpooled())
+                || self.logins.pool(pool).is_some()
             {
                 return pool.to_owned();
             }
         }
-        self.pool()
-            .map_or_else(|| pinned_column.to_owned(), |p| p.id.clone())
+        if let Some(pool) = self.pool() {
+            pool.id.clone()
+        } else if self.is_pinned_to_unpooled() {
+            UNPOOLED_COLUMN.to_owned()
+        } else {
+            pinned_column.to_owned()
+        }
     }
 
     /// The providers the left provider rail shows for `column`:
-    /// - with pools: the providers of the selected pool, or the pinned login's
-    ///   own provider when `column` is the pinned column;
+    /// - with pools: the providers of the selected pool, the providers of
+    ///   unpooled logins for `UNPOOLED_COLUMN`, or the pinned login's own
+    ///   provider when `column` is the pinned column;
     /// - without pools: every provider with a login on this runner, in order.
     pub fn picker_providers(&self, column: &str) -> Vec<String> {
         if !self.uses_pools() {
@@ -933,6 +1117,12 @@ impl<'a> ChipSettings<'a> {
                 }
             }
             return seen;
+        }
+        if column == UNPOOLED_COLUMN {
+            return crate::new_thread::unpooled_providers(
+                &self.logins.pools,
+                &self.logins.accounts,
+            );
         }
         match self.logins.pool(column) {
             Some(pool) => crate::new_thread::pool_providers(pool, &self.logins.accounts),
@@ -956,14 +1146,94 @@ impl<'a> ChipSettings<'a> {
         providers.into_iter().next()
     }
 
+    /// Like `resolve_picker_provider`, plus the rail's Starred tab:
+    /// - an explicit `STARRED_PROVIDER` stays on Starred;
+    /// - when nothing is explicitly picked yet (`picked == None`) and the
+    ///   thread's current model is starred in `column`, opens directly on
+    ///   Starred so the current selection is checked and all other starred
+    ///   models across providers are one click away;
+    /// - otherwise falls back to `resolve_picker_provider`.
+    pub fn resolve_picker_provider_with_starred(
+        &self,
+        column: &str,
+        picked: Option<&str>,
+        starred: &[String],
+    ) -> Option<String> {
+        if picked == Some(STARRED_PROVIDER) {
+            return Some(STARRED_PROVIDER.to_owned());
+        }
+        if picked.is_none()
+            && self
+                .starred_rows(column, starred)
+                .iter()
+                .any(|item| item.row.is_selected)
+        {
+            return Some(STARRED_PROVIDER.to_owned());
+        }
+        self.resolve_picker_provider(column, picked)
+    }
+
+    /// Starred models available in `column`, preserving the order the user
+    /// starred them in and skipping models whose provider isn't in `column`.
+    pub fn starred_rows(&self, column: &str, starred: &[String]) -> Vec<StarredPickerRow> {
+        if starred.is_empty() {
+            return Vec::new();
+        }
+        let by_provider: Vec<(String, Vec<PickerRow>)> = self
+            .picker_providers(column)
+            .into_iter()
+            .map(|provider| {
+                let rows = if !self.uses_pools() {
+                    self.rows(&provider, "")
+                } else if column == UNPOOLED_COLUMN {
+                    self.unpooled_provider_rows(&provider, "")
+                } else if let Some(pool) = self.logins.pool(column) {
+                    self.pool_provider_rows(pool, &provider, "")
+                } else if provider == self.provider {
+                    self.rows(&self.provider, "")
+                } else {
+                    Vec::new()
+                };
+                (provider, rows)
+            })
+            .collect();
+
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for key in starred {
+            let Some((provider, id)) = key.split_once(':') else {
+                continue;
+            };
+            let provider = if provider.is_empty() {
+                "claude"
+            } else {
+                provider
+            };
+            let Some((_, rows)) = by_provider.iter().find(|(p, _)| p == provider) else {
+                continue;
+            };
+            if let Some(row) = rows.iter().find(|r| r.id == id) {
+                let dedup = starred_model_key(provider, &row.id);
+                if seen.insert(dedup) {
+                    out.push(StarredPickerRow {
+                        provider: provider.to_owned(),
+                        row: row.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// The model sections shown in the Pool -> Provider -> Model picker:
     /// - Browsing (`query` empty): only the active `provider`'s models in
     ///   `column`, headed with the provider's title so the icon-only rail is
     ///   labelled.
     /// - Searching (`query` non-empty): searches across every provider in the
-    ///   selected pool (or across all providers when pools aren't used), with
-    ///   the active provider's matches first and every matching section headed
-    ///   with its provider's title.
+    ///   selected pool (or across all unpooled logins on `UNPOOLED_COLUMN`, or
+    ///   all providers when pools aren't used), with the active provider's
+    ///   matches first and every matching section headed with its provider's
+    ///   title.
     pub fn sections_for(
         &self,
         column: &str,
@@ -1003,7 +1273,9 @@ impl<'a> ChipSettings<'a> {
                 rows,
             }];
         }
-        let Some(shown) = self.logins.pool(column) else {
+        let is_unpooled = column == UNPOOLED_COLUMN;
+        let shown = (!is_unpooled).then(|| self.logins.pool(column)).flatten();
+        if !is_unpooled && shown.is_none() {
             let rows = self.rows(&self.provider, query);
             if rows.is_empty() {
                 return Vec::new();
@@ -1013,7 +1285,7 @@ impl<'a> ChipSettings<'a> {
                 provider: self.provider.clone(),
                 rows,
             }];
-        };
+        }
         if searching {
             let mut found = self.sections(column, query);
             for section in &mut found {
@@ -1027,7 +1299,10 @@ impl<'a> ChipSettings<'a> {
         let Some(provider) = provider else {
             return Vec::new();
         };
-        let rows = self.pool_provider_rows(shown, provider, "");
+        let rows = match shown {
+            Some(pool) => self.pool_provider_rows(pool, provider, ""),
+            None => self.unpooled_provider_rows(provider, ""),
+        };
         if rows.is_empty() {
             return Vec::new();
         }
@@ -1130,6 +1405,17 @@ pub fn short_account_name(id: &str, accounts: &[Account]) -> String {
         full
     } else {
         mine
+    }
+}
+
+/// "claude-1 (mike@example.com)": both, so Mike knows which login and which
+/// account to sign in as. Just the id when the name is the id.
+pub fn sign_in_label(account: &Account) -> String {
+    let name = account.name();
+    if name == account.id || name.is_empty() {
+        account.id.clone()
+    } else {
+        format!("{} ({name})", account.id)
     }
 }
 
@@ -1523,5 +1809,282 @@ mod tests {
         assert_eq!(search.len(), 1);
         assert_eq!(search[0].provider, "codex");
         assert_eq!(search[0].title.as_deref(), Some("Codex"));
+    }
+
+    #[test]
+    fn picker_no_pool_tab_lists_and_searches_unpooled_logins() {
+        let mut l = logins();
+        // In `logins()`, `codex-main` is not in any pool; add an unpooled Claude
+        // and an unpooled Cursor login too.
+        l.accounts.push(Account {
+            id: "claude-solo".into(),
+            provider: "claude".into(),
+            email: Some("mike@cannstudios.co".into()),
+            default_model: Some("opus".into()),
+            models: vec![
+                ModelChoice {
+                    id: "opus".into(),
+                    model: "claude-opus-5-5".into(),
+                    title: "Opus 5.5".into(),
+                    ..Default::default()
+                },
+                ModelChoice {
+                    id: "sonnet".into(),
+                    model: "claude-sonnet-5".into(),
+                    title: "Sonnet 5".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        l.accounts.push(Account {
+            id: "cursor-solo".into(),
+            provider: "cursor".into(),
+            models: vec![ModelChoice {
+                id: "composer-2".into(),
+                model: "composer-2".into(),
+                title: "Composer 2".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        // A pooled thread can select UNPOOLED_COLUMN, sees unpooled providers
+        // (Claude, Codex, Cursor), and no row is ticked on it.
+        let pooled = settings(&l);
+        assert!(pooled.has_unpooled());
+        assert!(!pooled.is_pinned_to_unpooled());
+        assert_eq!(
+            pooled.resolve_picker_pool(Some(UNPOOLED_COLUMN), "@pinned"),
+            UNPOOLED_COLUMN
+        );
+        assert_eq!(
+            pooled.picker_providers(UNPOOLED_COLUMN),
+            vec!["claude", "codex", "cursor"]
+        );
+        let browse = pooled.sections_for(UNPOOLED_COLUMN, Some("claude"), "");
+        assert_eq!(browse.len(), 1);
+        assert_eq!(browse[0].title.as_deref(), Some("Claude"));
+        assert!(browse[0].rows.iter().all(|r| !r.is_selected));
+
+        // Searching in UNPOOLED_COLUMN looks across all unpooled providers.
+        let search = pooled.sections_for(UNPOOLED_COLUMN, Some("claude"), "composer");
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].provider, "cursor");
+        assert_eq!(search[0].rows[0].title, "Composer 2");
+
+        // A thread pinned to an unpooled login defaults to UNPOOLED_COLUMN and
+        // ticks its active model.
+        let mut on_solo = settings(&l);
+        on_solo.pool_id = None;
+        on_solo.account = "claude-solo".into();
+        on_solo.provider = "claude".into();
+        on_solo.model = Some("sonnet".into());
+        assert!(on_solo.is_pinned_to_unpooled());
+        assert_eq!(
+            on_solo.resolve_picker_pool(None, "@pinned"),
+            UNPOOLED_COLUMN
+        );
+        let own_sections = on_solo.sections_for(UNPOOLED_COLUMN, Some("claude"), "");
+        assert!(own_sections[0]
+            .rows
+            .iter()
+            .any(|r| r.id == "sonnet" && r.is_selected));
+
+        // Once every account is in a pool, a stale UNPOOLED_COLUMN falls back.
+        l.pools[0].account_ids.extend([
+            "codex-main".into(),
+            "claude-solo".into(),
+            "cursor-solo".into(),
+        ]);
+        let all_pooled = settings(&l);
+        assert!(!all_pooled.has_unpooled());
+        assert_eq!(
+            all_pooled.resolve_picker_pool(Some(UNPOOLED_COLUMN), "@pinned"),
+            "claude"
+        );
+    }
+
+    #[test]
+    fn effort_levels_follow_model_and_hide_for_models_without_any() {
+        let l = RunnerLogins::from_hello(&json!({
+            "providers": [
+                { "id": "antigravity", "name": "Gemini", "effort": "claude" },
+                { "id": "opencode", "name": "OpenCode", "effort": "claude" },
+                { "id": "claude", "name": "Claude", "effort": "claude" }
+            ],
+            "accounts": [
+                {
+                    "id": "antigravity-main",
+                    "provider": "antigravity",
+                    "title": "Gemini",
+                    "defaultModel": "gemini-3.8-flash",
+                    "models": [
+                        { "id": "gemini-4-neon", "title": "Gemini 4 Neon", "effortLevels": ["low", "medium", "high", "xhigh"], "defaultEffort": "high" },
+                        { "id": "gemini-3.8-flash", "title": "Gemini 3.8 Flash", "effortLevels": ["low", "medium", "high"], "defaultEffort": "high" }
+                    ]
+                },
+                {
+                    "id": "opencode-main",
+                    "provider": "opencode",
+                    "title": "OpenCode",
+                    "models": [
+                        { "id": "opencode/gpt-6-astra", "title": "GPT-6 Astra", "effortLevels": ["low", "medium", "high", "xhigh", "max"] },
+                        { "id": "opencode/big-pickle", "title": "Big Pickle" }
+                    ]
+                },
+                {
+                    "id": "claude-main",
+                    "provider": "claude",
+                    "title": "Claude",
+                    "models": [
+                        { "id": "opus", "title": "Opus 5.5", "effortLevels": ["low", "medium", "high", "xhigh", "max"] },
+                        { "id": "claude-haiku-4-5-20251001", "title": "Haiku 4.5" }
+                    ]
+                }
+            ]
+        }));
+        let agy = &l.account("antigravity-main").unwrap().models;
+        assert_eq!(
+            l.effort_levels(Some("gemini-4-neon"), agy, "antigravity"),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            l.effort_levels(Some("gemini-3.8-flash"), agy, "antigravity"),
+            vec!["low", "medium", "high"]
+        );
+
+        let oc = &l.account("opencode-main").unwrap().models;
+        assert_eq!(
+            l.effort_levels(Some("opencode/gpt-6-astra"), oc, "opencode"),
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert!(
+            l.effort_levels(Some("opencode/big-pickle"), oc, "opencode")
+                .is_empty(),
+            "a model omitting effortLevels when sibling models list them offers none"
+        );
+
+        let claude = &l.account("claude-main").unwrap().models;
+        assert!(l
+            .effort_levels(Some("claude-haiku-4-5-20251001"), claude, "claude")
+            .is_empty());
+
+        // When no model on the login reports effortLevels (older CLI), fall back to the provider's levels.
+        let legacy = vec![ModelChoice {
+            id: "opus".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            l.effort_levels(Some("opus"), &legacy, "claude"),
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+    }
+    #[test]
+    fn gemini_has_its_service_name_without_provider_metadata() {
+        assert_eq!(provider_title("antigravity"), "Gemini");
+        assert_eq!(
+            RunnerLogins::default().provider_title("antigravity"),
+            "Gemini"
+        );
+    }
+
+    #[test]
+    fn starred_models_filter_by_column_keep_order_and_resolve_initial_tab() {
+        let mut l = logins();
+        l.accounts.push(Account {
+            id: "opencode-main".into(),
+            provider: "opencode".into(),
+            models: vec![ModelChoice {
+                id: "google/gemini-4-neon".into(),
+                model: "google/gemini-4-neon".into(),
+                title: "Gemini 4 Neon".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        l.pools.push(Pool {
+            id: "mixed".into(),
+            title: "Mixed".into(),
+            account_ids: vec![
+                "codex-main".into(),
+                "claude-main".into(),
+                "opencode-main".into(),
+            ],
+            ..Default::default()
+        });
+
+        let mut starred = Vec::new();
+        assert!(toggle_starred_model(
+            &mut starred,
+            "opencode",
+            "google/gemini-4-neon"
+        ));
+        assert!(toggle_starred_model(&mut starred, "claude", "opus"));
+        assert!(toggle_starred_model(&mut starred, "codex", "gpt-6.1-sol"));
+        assert!(is_model_starred(&starred, "claude", "opus"));
+        assert!(is_model_starred(&starred, "", "opus"));
+        assert!(!toggle_starred_model(&mut starred, "codex", "gpt-6.1-sol"));
+        assert!(!is_model_starred(&starred, "codex", "gpt-6.1-sol"));
+        assert!(toggle_starred_model(&mut starred, "codex", "gpt-6.1-sol"));
+
+        // Preserves user's starred order across providers in the mixed pool.
+        let mut s = settings(&l);
+        s.pool_id = Some("mixed".into());
+        s.model = Some("opus".into());
+        let in_mixed = s.starred_rows("mixed", &starred);
+        assert_eq!(
+            in_mixed
+                .iter()
+                .map(|r| (r.provider.as_str(), r.row.id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("opencode", "google/gemini-4-neon"),
+                ("claude", "opus"),
+                ("codex", "gpt-6.1-sol"),
+            ]
+        );
+        assert!(in_mixed[1].row.is_selected);
+
+        // In the Claude-only pool, Codex and OpenCode stars are filtered out.
+        let in_claude = s.starred_rows("claude", &starred);
+        assert_eq!(in_claude.len(), 1);
+        assert_eq!(in_claude[0].provider, "claude");
+        assert_eq!(in_claude[0].row.id, "opus");
+
+        // Initial tab opens on Starred when the thread's current model is starred.
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("mixed", None, &starred)
+                .as_deref(),
+            Some(STARRED_PROVIDER)
+        );
+        // When the thread's current model isn't starred, opens on its provider.
+        s.model = Some("sonnet".into());
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("mixed", None, &starred)
+                .as_deref(),
+            Some("claude")
+        );
+        // Explicitly picking Starred stays on Starred even when nothing is starred.
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("mixed", Some(STARRED_PROVIDER), &[])
+                .as_deref(),
+            Some(STARRED_PROVIDER)
+        );
+    }
+
+    #[test]
+    fn apply_settings_updates_default_cwd_and_ignores_missing_or_blank() {
+        let mut l = logins();
+        l.defaults.cwd = "/Users/alex/old".into();
+
+        assert!(!l.apply_settings(&json!({})));
+        assert!(!l.apply_settings(&json!({ "defaultCwd": "   " })));
+        assert_eq!(l.defaults.cwd, "/Users/alex/old");
+
+        assert!(l.apply_settings(&json!({ "defaultCwd": " /Users/alex/new " })));
+        assert_eq!(l.defaults.cwd, "/Users/alex/new");
+
+        assert!(!l.apply_settings(&json!({ "defaultCwd": "/Users/alex/new" })));
     }
 }

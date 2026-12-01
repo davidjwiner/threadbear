@@ -10,18 +10,9 @@ thread can be in several projects, and it keeps `goals`, `state` and
 the librarian and the agents do. Kept in `projects.json` in the data dir;
 which projects a thread is in is kept with the thread.
 
-**Parts.** A project can be a part of another (`parentId`), for one
-body of work with separate strands (Threadbear, its GPUI port and its
-Android app), so each part keeps its own goals, state and notes rather
-than every thread being told all of them. One level only: a part can't
-have parts, and a project with parts can't become one. A thread in a part
-is told the parent's title and goals in its brief, then the part's own
-(see "The brief"); a thread in the parent is told the parts' names. The
-librarian doesn't set parents: Mike does, or an agent with `update_project`'s
-`parent`. Merging a project moves its parts to the kept one (or makes them
-projects of their own if that one is a part); deleting one makes its parts
-projects of their own. Parts go to Convex as projects of their own: the
-phone and the website list them flat, without `parentId`, for now.
+Projects don't nest. A `parentId` that an older runner saved, or an older
+app sends to `projects.create` or `projects.update`, is dropped: projects
+nested inside another until 28 Nov 2026 load as projects of their own.
 
 **Patches.** A thread loads patches from, in this order: `~/.threadbear/`,
 each folder of each of its projects (the built-in ones and the patch
@@ -40,14 +31,16 @@ gave every chip twice.
 A fresh session (a new thread, a move or account change that starts a new
 native session) gets the brief as instructions: each project's title,
 folders, goals and state, at most about 2,000 characters in all, and that
-`read_project` has the notes. A part's block starts with its parent's
-title and goals (not the parent's state or notes); a parent's ends with a
-line naming its parts. Claude gets it appended to the system
+`read_project` has the notes. Claude gets it appended to the system
 prompt, Codex as developer instructions. A live or resumed session (Claude
 Code ignores new instructions on a resume) hears about a project it hasn't
 been told about at the start of its next message, in a line beginning
 `[Threadbear project]`; a session from before projects existed gets the
 whole brief that way. An agent that joined a project itself isn't told.
+
+With the Memory vault experiment on, sessions also carry vault memory, and a
+project joined mid-session sends its vault memory with the next message;
+`runner/src/experiments/memoryVault.md` says what goes and when.
 
 **The librarian** is the runner's own background job that keeps projects
 up to date, on the small model (`models.*`, feature `projects`, inside the
@@ -219,7 +212,71 @@ same call) and `notes` (all of them, for a restructure; not with
 the notes in one step (`editNotes` on it, a `drain.projects` op too), and
 after a card it refuses the call if the notes aren't the ones judged.
 
-### Project tasks
+### Tasks
+
+With the `projectTasks` experiment on, every project has its own tasks, a
+Linear-style list that threads, the librarian, sweepers and Mike all keep.
+They're kept in Convex (`projectTasks`, API 122), so the phone and the web
+read the same ones; the runner follows the table and keeps a copy in
+`tasks.json` in the data dir, which is the store itself with sync off or a
+backend before 122. The app only talks to its runner.
+
+```ts
+type ProjectTask = {
+  id: string             // "t_" and 10 letters and digits
+  number: number         // 1, 2, 3 in each project, shown as #41
+  projectId: string
+  type: "task" | "question"
+  title: string          // short and plain, at most 80 characters
+  state: "todo" | "doing" | "waiting" | "done" | "dropped"
+                         // a question is open in todo and solved in done
+  owner?: { kind: "you" } | { kind: "agent" } | { kind: "person"; name: string }
+                         // none: an agent's task, or Mike's question
+  parentId?: string      // nests under another task of the same project
+  details?: string       // markdown, at most 2,000 characters
+  answer?: string        // a question: what settled it
+  options?: { label: string; does?: string }[]   // a question's choices
+  due?: string           // ISO date or time
+  threadIds: string[]    // the first is where it came from, the rest work on it
+  order: number          // sorts it among its siblings, lowest first
+  by: "you" | "agent" | "librarian"
+  rev: number            // goes up by one each write
+  createdAt: string; updatedAt: string; closedAt?: string
+}
+```
+
+Nesting goes as deep as it likes, never in a loop, and only inside one
+project. Taking a task out drops its children too (state `dropped`); done
+and dropped tasks stay listed for 30 days after `closedAt`.
+
+**Questions fill in by themselves.** When a thread in a project and Mike
+work out where to go next, the librarian's look (above) lists the open
+questions about the project that came up (`questions: [{ title, details? }]`),
+added as `type: "question"` with `by: "librarian"` and the thread in
+`threadIds`, unless an open one says the same. Its answer also names any of
+the project's open questions Mike has settled in that thread
+(`solved: [{ id, answer }]`): they move to done with the answer. Only Mike's
+own words settle one, never the agent's guess. Agents can add and close
+them too, with `update_tasks`. Mike can tick or untick any of them.
+
+| Method | Params | Reply |
+| --- | --- | --- |
+| `tasks.list` | `{ projectId? }` | `{ tasks: ProjectTask[], on: boolean }` |
+| `tasks.create` | `{ projectId, title, type?, state?, owner?, parentId?, details?, options?, due?, threadId? }` | `{ task }` |
+| `tasks.update` | `{ taskId, rev?, title?, type?, state?, owner?, parentId?, details?, answer?, options?, due?, addThread?, beforeId? }` | `{ task }` |
+
+`null` clears `owner`, `parentId`, `details`, `answer`, `options` or `due`. A
+`rev` that isn't the task's refuses the write (someone else changed it), and
+the app loads it again. `tasks.updated` carries `{ projectId, tasks }`, the
+project's whole list, after every change. With the experiment off `tasks.list`
+answers `on: false` and an empty list, and writes refuse.
+
+Agents get two tools: `list_tasks` (a project's tasks, open ones nested,
+done ones with `all`) and `update_tasks` (`add` and `edit` lists in one
+call). `read_project` lists the open ones, and a thread's brief says how
+many there are.
+
+### Notion task boards
 
 A project can name a Notion page (`notion`) with its task board on it: a
 database with a Status column, like a Notion board. The runner reads it
@@ -276,6 +333,13 @@ and a thread's brief has one line saying the board is there and how many
 are open. With no gateway, `error` says so.
 
 ## Schedules
+
+Restricted updates, deletes and manual runs bind the execution inputs the
+caller saw. API 120 compares those inputs in the backend transaction too.
+A remote manual run carries its caller's access ceiling and is checked
+again against its receiving thread or new-thread mode before delivery.
+Older runners cannot claim bound requests; an older backend refuses these
+restricted mutations until updated.
 
 A schedule sends a message at a set time, once (`at`) or over and over
 (`cron`), like Convex's scheduled functions and crons. It either sends to
@@ -545,7 +609,7 @@ schedule keeps `poolId` (and `provider`), so the run still picks its login.
 
 ## Recipes
 
-Behind the `recipes` experiment. A recipe is a technique someone found worth
+A recipe is a technique someone found worth
 keeping (a morning brief, a nightly look back, an email watcher), written so
 an agent can set it up for anyone: one `RECIPE.md`, with an optional header
 picture beside it. The format is in `runner/src/recipes/FORMAT.md`. The ones
@@ -637,7 +701,7 @@ given from then while it's on.
 | Method | Params | Result |
 |---|---|---|
 | `recipes.list` | `{}` | `{ recipes: RecipeSummary[] }`, on first, then the rest by name |
-| `recipes.get` | `{ id }` | `{ recipe: RecipeSummary & { about, example?, examples: RecipeExample[], file, runs: RecipeRun[] } }`. `about` is Markdown (the file's section). `examples` are its made-up runs, each drawn as its thread would show it: `RecipeExample` is `{ title?, you?, reply, card?: { headline, options: string[] } }`, the thread's title, what the user said first (for a habit), the agent's reply in Markdown and its end card; `example` is the first one's `reply`, for a client from before `examples`; `file` is the `RECIPE.md` path. `RecipeRun` is `{ threadId, title, at, headline?, needsYou, seen, archived }`, the threads its schedules started in the last 30 days (and for a recipe whose feature starts its own threads, those: its file's `runsFrom` names the label they're started under), newest first, 60 at most |
+| `recipes.get` | `{ id }` | `{ recipe: RecipeSummary & { about, adds: RecipeSetupItem[], folder?, example?, examples: RecipeExample[], file, runs: RecipeRun[] } }`. `about` is Markdown (the file's section). `adds` lists what turning the recipe on creates, reads or inserts (`## What it sets up`, each `{ kind, title, detail? }`); `folder` is its local working folder path (omitted for habit-only recipes). `examples` are its made-up runs, each drawn as its thread would show it: `RecipeExample` is `{ title?, you?, reply, card?: { headline, options: string[] } }`, the thread's title, what the user said first (for a habit), the agent's reply in Markdown and its end card; `example` is the first one's `reply`, for a client from before `examples`; `file` is the `RECIPE.md` path. `RecipeRun` is `{ threadId, title, at, headline?, needsYou, seen, archived }`, the threads its schedules started in the last 30 days (and for a recipe whose feature starts its own threads, those: its file's `runsFrom` names the label they're started under), newest first, 60 at most |
 | `recipes.add` | `{ id, habit?, name? }` | For an `instant` recipe `{ recipe }`, on from now. Otherwise `{ threadId, thread }` (`thread` its `ThreadSummary`, so a client opens it at once): starts a thread in `<recipes folder>/<id>` (made if need be), on the default pool and mode, whose message points its agent at the recipe's file and has it set the recipe up with the user. The recipe is `settingUp` from now |
 | `recipes.setOn` | `{ id, on, habit?, name? }` | `{ recipe }`. Off pauses each of its schedules, stops its habit being given (and turns its experiment off); on resumes them, takes its habit as its file has it now (and turns it on). A recipe still setting up just records the choice |
 | `recipes.remove` | `{ id }` | `{ removed: true }`: deletes its schedules, stops its habit, turns its experiment off and forgets it, so it's `add` again. Its files stay |
@@ -649,96 +713,3 @@ recipe's file, its state, its schedules or the threads they started. The
 runner looks every 30 seconds and at once after its own changes; a client
 fetches `recipes.list` again (and `recipes.get` for a recipe it shows). With
 the experiment off every method fails with `-32601`.
-## Project coordinators
-
-The `coordinators` experiment adds one optional coordinator to a project. It is an
-ordinary thread using the normal pool/model settings, and you can switch its model
-or provider at will. No coordinator budget, spending limit or cost estimate is
-added.
-
-The project home has Conversation, Activity, To-dos and Threads tabs. Its right
-Highlights pane draws the shared project goals, state and notes; these stay the
-same records `projects.get` and `projects.update` read and write. The conversation
-is the audit trail. Routine work uses runner-managed hidden helper sessions
-(started and resumed through the `coordinator` tool, never separate inbox
-threads), surfaced in Activity and readable via `threads.subagent`. Questions and
-permission requests from helpers go to the coordinator. Only it asks the user.
-
-`projects.update` optionally takes `ifUnchanged: { goals?, state?, notes? }`.
-The owning runner compares every supplied baseline before writing anything. A
-conflict leaves the project unchanged and the editor keeps the user's draft.
-
-Requests (local runner; other clients tolerate the unknown methods/notification):
-
-| Method | Params | Reply |
-| --- | --- | --- |
-| `coordinators.list` | `{}` | `{ coordinators: Coordinator[] }` |
-| `coordinators.get` | `{ projectId }` | `{ coordinator }` |
-| `coordinators.start` | `{ projectId, accountId?, poolId?, model?, effort? }` | `{ coordinator, thread }` |
-| `coordinators.pause` | `{ projectId, paused }` | `{ coordinator }` |
-| `coordinators.addTask` | `{ projectId, title, doneWhen }` | `{ coordinator }` |
-| `coordinators.update` | `{ projectId, charter?, interests?, wakeAt? }` | `{ coordinator }` |
-| `coordinators.answer` | `{ projectId, questionId, answer }` | `{ coordinator }` |
-
-`coordinators.updated` carries `{ coordinators: Coordinator[] }`, and the app
-loads `coordinators.list` again after reconnect. With the experiment off, lists
-are empty and writes refuse; existing coordinator identities still retain their
-tool restrictions. They cannot become unrestricted threads by turning it off.
-
-`Coordinator` is `{ projectId, threadId, state: "active" | "paused", charter,
-interests: string[], tasks, questions, updatedAt, wakeAt? }`. Tasks have `{ id,
-title, doneWhen, state, run? }`; task state is `todo`, `working`, `blocked`,
-`review` or `done`. Run is `{ id, agentId?, nativeTaskId?, nativeRunId?, status,
-summary?, updatedAt }`.
-Run states are `queued`, `running`, `interrupted`, `completed`, `failed`, `stopped`.
-One transition function owns the allowed moves. Starting or resuming a helper
-reserves the run and starts a hidden runner-owned helper session (inheriting the
-coordinator's pool/model or overriding them). Its turn outcome updates the run
-and wakes the coordinator. The UI does not manually mark running work done.
-Questions have `{ id, agentId, questions, state, answer? }`.
-
-The runner stores the registry outside the model's context, including briefs,
-helper session identities and checkpoints. Each execution has its own run
-generation; late results from earlier executions cannot finish resumed work.
-Helper completion puts the task in review and wakes the coordinator. The
-coordinator checks its result against `doneWhen` before `completeTask` marks it
-done; `archiveTask` retains the full finished record in `coordinator-history.jsonl`
-and frees its active-list space. These actions use the scoped coordinator tool,
-with `taskId`, rather than a manual running-task checkbox. Restart marks
-unfinished execution interrupted and does not auto-resume hidden helpers; the next
-coordinator turn reconciles them rather than blindly replaying work. A known
-helper may be resumed explicitly with `resumeHelper`. Otherwise a new helper
-starts from its saved checkpoint. Compaction (on CLIs that support `/compact`)
-waits for helpers to finish, retains the charter and rereads canonical project
-records after compaction.
-
-Only the user-facing app may start or pause a coordinator. The coordinator's
-`coordinator` tool may read its own registry, add tasks, select/complete/archive
-tasks, start or resume hidden helpers, update its charter and interests, set a
-wake time and record answers to helper questions. Thread-owned RPC credentials
-cannot start or reconfigure another coordinator, and neither coordinator nor
-helper shells may use thread-owned RPC to create threads or mutate other work.
-Coordinator read-only and helper non-escalation boundaries are enforced in each
-adapter before Full access (Claude `PreToolUse`, Codex read-only sandbox and
-approval refusal, ACP `session/request_permission` and Cursor `ask` mode), plus
-hidden helper suppression of user approval and question cards.
-
-Pause blocks new dispatch and all coordinator/helper tool calls, cancels pending
-wake timers and interrupts its CLI. Resume reconciles interrupted work. It does
-not pause independent threads that the coordinator messages. Completion/failure
-events from project threads and matching interest keywords are deduplicated and
-batched for ten minutes; progress does not wake it. An explicit timer or a helper
-question wakes it without that batch delay. Sources remain quoted event data.
-
-Queued coordinator updates survive runner recovery. An update already started
-has a durable receipt; a still-queued update remains queued rather than becoming
-an unsent-message note. Runner handover ends coordinator sessions and records
-unfinished work before the replacement takes over the registry. A project with
-an active coordinator cannot be deleted or merged: pause it first. Removal then
-archives its conversation and execution records before removing the identity.
-
-This version watches completed project threads and literal interest keywords.
-It does not yet classify incoming email, Slack or Sentry through the librarian.
-The project document follows the existing canonical project updates in place;
-a browsable document-version history and per-edit source links are not included.
-
