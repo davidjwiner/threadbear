@@ -392,6 +392,29 @@ test('a rejected rate limit blocks the account, fails the turn as usageLimit, an
   }
 });
 
+test("past the plan's limit on extra usage, the login isn't blocked and a failed turn isn't a usage limit", () => {
+  const n = normalizer();
+  const reset = Math.floor(GENERATED / 1000) + 600;
+  const onExtra = {
+    ...RATE_LIMIT_EVENT,
+    rate_limit_info: {
+      status: 'rejected', resetsAt: reset, rateLimitType: 'five_hour', overageStatus: 'allowed', isUsingOverage: true,
+      unifiedWindows: { five_hour: { utilization: 1, resetsAt: reset, status: 'rejected' }, seven_day: { utilization: 0.4, resetsAt: reset + 86_400, status: 'allowed' } },
+    },
+  };
+  const [limits] = n.handle(onExtra) as Extract<AdapterOutput, { kind: 'limits' }>[];
+  assert.equal(limits.blocked, false);
+  assert.equal(limits.windows.find((w) => w.kind === 'five_hour')?.remainingPercent, 0, 'the window still shows used up');
+  const [res] = n.handle({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'boom', duration_ms: 5 });
+  assert.equal((res as any).result.errorKind, undefined);
+  // Once the extra usage runs out too, it's a block again.
+  const out = { ...onExtra, rate_limit_info: { ...onExtra.rate_limit_info, overageStatus: 'rejected', isUsingOverage: false } };
+  assert.equal(rateLimitReading(out.rate_limit_info)?.blocked, true);
+  assert.equal(rateLimitReading({ ...onExtra.rate_limit_info, isUsingOverage: undefined, overageStatus: 'allowed_warning' })?.blocked, false);
+  // The CLI's own refusal says isUsingOverage false, even with overage allowed.
+  assert.equal(rateLimitReading({ ...onExtra.rate_limit_info, isUsingOverage: false })?.blocked, true);
+});
+
 test("a rejected Fable window fails the turn without blocking the login's other models", () => {
   const n = normalizer();
   const reset = Math.floor(GENERATED / 1000) + 600;
