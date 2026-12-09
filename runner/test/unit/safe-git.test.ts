@@ -1345,7 +1345,10 @@ test("a relative index file in a checkout reached through a link works, and a gi
   execFileSync('git', ['-C', from, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qam', 'second'], { stdio: 'pipe' });
   const clone = path.join(other, 'shallow');
   execFileSync('git', ['clone', '-q', '--depth', '1', `file://${from}`, clone], { stdio: 'pipe' });
+  // Once only: the hook is global, so another git finishing in this process
+  // (a busy Mac runs a slow one late) would otherwise move the link too.
   gitStepsForTests.ran = () => {
+    if (fs.lstatSync(path.join(clone, '.git')).isSymbolicLink()) return;
     fs.renameSync(path.join(clone, '.git'), path.join(other, 'moved.git'));
     fs.symlinkSync(path.join(other, 'moved.git'), path.join(clone, '.git'));
   };

@@ -387,7 +387,8 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
   let workerPid = 0;
   try {
     let wrapperPid = 0;
-    for (let i = 0; i < 300; i++) {
+    // Starting node and landing's git steps take well past 15s on a busy Mac.
+    for (const until = Date.now() + 60_000; Date.now() < until; ) {
       if (fs.existsSync(pidFile) && fs.existsSync(wrapperPidFile)) {
         const w = Number(fs.readFileSync(pidFile, 'utf8').trim());
         const wp = Number(fs.readFileSync(wrapperPidFile, 'utf8').trim());
@@ -403,7 +404,7 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
 
     // Wait until the wrapper process itself has exited before killing the landing process.
     let wrapperAlive = true;
-    for (let i = 0; i < 100; i++) {
+    for (const until = Date.now() + 20_000; Date.now() < until; ) {
       try {
         process.kill(wrapperPid, 0);
       } catch {
@@ -418,7 +419,7 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
     await new Promise<void>((resolve) => child.once('exit', () => resolve()));
 
     let alive = true;
-    for (let i = 0; i < 40; i++) {
+    for (const until = Date.now() + 20_000; Date.now() < until; ) {
       try {
         process.kill(workerPid, 0);
       } catch {
@@ -469,7 +470,8 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
 
     let guardPgid = 0;
     let wrapperPid = 0;
-    for (let i = 0; i < 300; i++) {
+    // Starting node and landing's git steps take well past 15s on a busy Mac.
+    for (const until = Date.now() + 60_000; Date.now() < until; ) {
       if (fs.existsSync(pgidFile) && fs.existsSync(wrapperPidFile) && fs.existsSync(helperPidFile)) {
         const g = Number(fs.readFileSync(pgidFile, 'utf8').trim());
         const wp = Number(fs.readFileSync(wrapperPidFile, 'utf8').trim());
@@ -487,7 +489,7 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
 
     // Wait for wrapper to exit, then verify guard is still alive reserving PGID.
     let wrapperAlive = true;
-    for (let i = 0; i < 100; i++) {
+    for (const until = Date.now() + 20_000; Date.now() < until; ) {
       try {
         process.kill(wrapperPid, 0);
       } catch {
