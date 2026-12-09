@@ -5,7 +5,8 @@ const TS = ["{runner,relay,convex,web}/**/*.{ts,tsx,mts,cts}"];
 
 export default [
   // Lints the TypeScript in convex/, web/, relay/, runner/ and features/
-  // (the GPUI specs' steps, typed by features/tsconfig.json). The rest is
+  // (the GPUI specs' steps, typed by features/tsconfig.json), and extras/
+  // (opt-in add-ons such as extras/todos, without type info). The rest is
   // Swift, Rust and the public site, each with checks of its own, and the
   // mock runner (plain JavaScript, never linted; check.sh parses it).
   // runner/ and features/ aren't React: their use... functions aren't hooks.
@@ -25,7 +26,7 @@ export default [
       "app/**",
       "dock/**",
     ],
-    untyped: ["runner/scripts/**"],
+    untyped: ["runner/scripts/**", "extras/**"],
     notReact: ["runner/**", "relay/**", "features/**"],
   })),
   {

@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>To-dos</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --fg: #1d1d1f; --muted: #86868b; --line: #e5e5ea;
+    --hover: #f5f5f7; --accent: #0a84ff; --input: #f2f2f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1e; --fg: #f5f5f7; --muted: #8e8e93; --line: #2c2c2e; --hover: #242426; --input: #2c2c2e; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg);
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
+  .add { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 12px 12px 8px; }
+  .add input { width: 100%; border: 1px solid transparent; outline: none; border-radius: 8px;
+    padding: 8px 10px; font: inherit; color: var(--fg); background: var(--input); }
+  .add input:focus { border-color: var(--accent); }
+  h2 { all: unset; display: flex; align-items: center; gap: 6px; padding: 12px 14px 4px;
+    font-size: 11px; font-weight: 600; letter-spacing: .02em; color: var(--muted); text-transform: uppercase; cursor: default; }
+  h2 .n { font-weight: 500; }
+  h2.fold { cursor: pointer; user-select: none; }
+  h2.fold::before { content: "▾"; display: inline-block; transition: transform .15s; }
+  h2.fold.closed::before { transform: rotate(-90deg); }
+  ul { list-style: none; margin: 0; padding: 0 4px; }
+  li { display: flex; gap: 10px; align-items: flex-start; padding: 7px 10px; border-radius: 8px; }
+  li:hover { background: var(--hover); }
+  .box { flex: none; width: 17px; height: 17px; margin-top: 1px; border-radius: 50%;
+    border: 1.5px solid var(--muted); background: none; padding: 0; cursor: pointer; display: grid; place-items: center; }
+  .box:hover { border-color: var(--accent); }
+  li.done .box { background: var(--accent); border-color: var(--accent); }
+  li.done .box::after { content: ""; width: 8px; height: 4px; margin-top: -2px;
+    border: solid #fff; border-width: 0 0 1.75px 1.75px; transform: rotate(-45deg); }
+  .text { flex: 1; min-width: 0; }
+  .title { word-wrap: break-word; outline: none; border-radius: 4px; }
+  .title[contenteditable="true"] { background: var(--input); padding: 0 3px; margin: 0 -3px; }
+  li.done .title { text-decoration: line-through; color: var(--muted); }
+  .detail { color: var(--muted); font-size: 12px; margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .side { flex: none; display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .side a, .side button { color: var(--muted); text-decoration: none; background: none; border: 0; padding: 0 2px;
+    font: inherit; font-size: 13px; cursor: pointer; line-height: 1; }
+  .side a:hover, .side button:hover { color: var(--accent); }
+  .side button.del { visibility: hidden; }
+  li:hover .side button.del { visibility: visible; }
+  .empty { color: var(--muted); padding: 24px 14px; text-align: center; }
+  .err { color: #ff453a; padding: 0 14px 6px; font-size: 12px; }
+</style>
+</head>
+<body>
+  <form class="add" id="add" autocomplete="off">
+    <input id="new" placeholder="Add a to-do, then press Return" maxlength="200" autofocus>
+  </form>
+  <div class="err" id="err" hidden></div>
+  <div id="list"></div>
+<script>
+const KEY = new URLSearchParams(location.search).get('t') || '';
+const $ = (id) => document.getElementById(id);
+let todos = [];
+let editing = false;
+const closed = new Set(JSON.parse(localStorage.getItem("closed") || "[]"));
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined
+    ? { headers: { 'x-todos-key': KEY } }
+    : { method: 'POST', headers: { 'x-todos-key': KEY, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+function showError(e) { $('err').hidden = !e; $('err').textContent = e ? `Couldn't save: ${e.message || e}` : ''; }
+
+function ago(iso) {
+  if (!iso) return '';
+  const m = (Date.now() - Date.parse(iso)) / 6e4;
+  if (m < 60) return 'now';
+  if (m < 60 * 24) return `${Math.floor(m / 60)}h`;
+  return `${Math.floor(m / 1440)}d`;
+}
+const when = (t) => Date.parse(t.when || t.added);
+
+function render() {
+  if (editing) return;
+  const groups = [
+    ['Mine', todos.filter((t) => !t.done && t.source === 'mine').sort((a, b) => when(b) - when(a))],
+    ['From Slack', todos.filter((t) => !t.done && t.source === 'slack').sort((a, b) => when(b) - when(a))],
+    ['Done', todos.filter((t) => t.done).sort((a, b) => Date.parse(b.doneAt || 0) - Date.parse(a.doneAt || 0))],
+  ];
+  const list = $('list');
+  list.textContent = '';
+  if (!todos.length) {
+    list.innerHTML = '<div class="empty">Nothing here. Add one above.</div>';
+    return;
+  }
+  for (const [name, items] of groups) {
+    if (!items.length) continue;
+    const h = document.createElement('h2');
+    const foldable = name === 'Done';
+    if (foldable) {
+      h.className = 'fold' + (closed.has(name) ? ' closed' : '');
+      h.onclick = () => { closed.has(name) ? closed.delete(name) : closed.add(name);
+        localStorage.setItem('closed', JSON.stringify([...closed])); render(); };
+    }
+    h.append(name + ' ', Object.assign(document.createElement('span'), { className: 'n', textContent: items.length }));
+    list.append(h);
+    if (foldable && closed.has(name)) continue;
+    const ul = document.createElement('ul');
+    for (const t of items) ul.append(row(t));
+    list.append(ul);
+  }
+}
+
+function row(t) {
+  const li = document.createElement('li');
+  if (t.done) li.className = 'done';
+  const box = document.createElement('button');
+  box.className = 'box';
+  box.title = t.done ? 'Mark not done' : 'Mark done';
+  box.onclick = () => mutate('/api/toggle', { id: t.id, done: !t.done }, () => {
+    t.done = !t.done; t.doneAt = t.done ? new Date().toISOString() : undefined; });
+
+  const text = document.createElement('div');
+  text.className = 'text';
+  const title = document.createElement('div');
+  title.className = 'title';
+  title.textContent = t.title;
+  title.title = 'Double-click to edit';
+  title.ondblclick = () => edit(title, t);
+  text.append(title);
+  if (t.detail) text.append(Object.assign(document.createElement('div'), { className: 'detail', textContent: t.detail, title: t.detail }));
+
+  const side = document.createElement('div');
+  side.className = 'side';
+  side.append(t.done ? ago(t.doneAt) : ago(t.when || t.added));
+  if (t.url && /^https:\/\//.test(t.url)) {
+    const a = Object.assign(document.createElement('a'), { href: t.url, target: '_blank', rel: 'noopener', textContent: '↗', title: 'Open in Slack' });
+    side.append(a);
+  }
+  if (t.source === 'mine') {
+    const del = Object.assign(document.createElement('button'), { className: 'del', textContent: '×', title: 'Delete' });
+    del.onclick = () => mutate('/api/delete', { id: t.id }, () => { todos = todos.filter((x) => x !== t); });
+    side.append(del);
+  }
+  li.append(box, text, side);
+  return li;
+}
+
+function edit(el, t) {
+  editing = true;
+  el.contentEditable = 'true';
+  el.focus();
+  document.getSelection().selectAllChildren(el);
+  const finish = (keep) => {
+    el.contentEditable = 'false';
+    editing = false;
+    const title = el.textContent.trim();
+    if (keep && title && title !== t.title) mutate('/api/rename', { id: t.id, title }, () => { t.title = title; });
+    else render();
+  };
+  el.onkeydown = (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); el.onblur = null; finish(true); }
+    if (e.key === 'Escape') { el.onblur = null; finish(false); }
+  };
+  el.onblur = () => finish(true);
+}
+
+// Change it here at once, then save; the server's answer is the truth.
+async function mutate(path, body, optimistic) {
+  optimistic(); render();
+  try { todos = await api(path, body); showError(null); } catch (e) { showError(e); await refresh(); }
+  render();
+}
+
+async function refresh() {
+  try { todos = await api('/api/todos'); render(); } catch (e) { /* the server may be restarting */ }
+}
+
+$('add').onsubmit = (e) => {
+  e.preventDefault();
+  const title = $('new').value.trim();
+  if (!title) return;
+  $('new').value = '';
+  mutate('/api/add', { title }, () => {
+    todos.push({ id: 'pending:' + Date.now(), title, source: 'mine', done: false, added: new Date().toISOString() });
+  });
+};
+
+refresh();
+setInterval(refresh, 5000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+</script>
+</body>
+</html>
