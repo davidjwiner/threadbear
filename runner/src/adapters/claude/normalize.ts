@@ -452,10 +452,11 @@ export class ClaudeNormalizer {
 
   // Big output (Bash over about 30 KB) is saved by the CLI to a file in the
   // account's folder, and the result only holds a preview. Keep a copy of
-  // the full output in the thread and point at it.
+  // the full output in the thread and point at it. Only the CLI's own field
+  // says where: the path in a preview's text is whatever the tool printed
+  // (an agent can print one naming any file), so it's never followed.
   private persistedOutput(id: string, text: string, tur: AnyMsg | undefined): { text: string; truncated: boolean; blobPath?: string } | null {
-    let src = typeof tur?.persistedOutputPath === 'string' ? (tur.persistedOutputPath as string) : '';
-    if (!src && text.startsWith('<persisted-output>')) src = /Full output saved to: (.+)/.exec(text)?.[1]?.trim() ?? '';
+    const src = typeof tur?.persistedOutputPath === 'string' ? (tur.persistedOutputPath as string) : '';
     if (!src) return null;
     const blobPath = this.ctx.copyBlob(id, src);
     const r = truncateText(text, id, this.ctx);
@@ -492,7 +493,7 @@ export class ClaudeNormalizer {
 
   // The account's room left, which the CLI reports with every model call.
   // It goes to the UsageStore; status "rejected" means the login is at its
-  // limit, and a turn that then fails failed on it, unless it's carrying on
+  // limit, and a turn that then fails failed on it, unless it is carrying on
   // with extra usage (onExtraUsage).
   private rateLimit(msg: AnyMsg, out: AdapterOutput[]): void {
     const reading = rateLimitReading(msg.rate_limit_info);
@@ -597,17 +598,19 @@ function usageWindow(type: string, utilization: unknown, resetsAt: unknown): Usa
   return w;
 }
 
-// Past the plan's limit but carrying on with extra usage: the CLI still
-// says "rejected" for the plan's window, with overageStatus "allowed" (or
-// "allowed_warning") and isUsingOverage true. Turns go on, billed, until
-// the extra usage runs out (overageStatus "rejected"), so the login isn't
-// blocked and a turn that fails didn't fail on its limit.
+// Past the plan's limit but carrying on with billed extra usage: the CLI
+// still marks the plan window "rejected", with isUsingOverage true (or
+// overageStatus "allowed" / "allowed_warning" on older CLIs that omit
+// isUsingOverage). While extra usage is active and not itself rejected,
+// turns continue and the login is not blocked.
 export function onExtraUsage(info: AnyMsg | undefined): boolean {
   if (!info || typeof info !== 'object') return false;
-  // A refusal the CLI made itself says isUsingOverage false, whatever
-  // overageStatus says; only a CLI that sends no isUsingOverage is read
-  // from overageStatus.
+  if (info.overageStatus === 'rejected') return false;
   if (typeof info.isUsingOverage === 'boolean') return info.isUsingOverage;
+  // Without isUsingOverage, don't let an account-level overageStatus hide a
+  // model-specific rejection (e.g. Fable's weekly window).
+  const rejected = typeof info.rateLimitType === 'string' ? RATE_LIMIT_WINDOWS[info.rateLimitType] : undefined;
+  if (rejected?.kind === 'weekly_model') return false;
   return info.status === 'rejected' && (info.overageStatus === 'allowed' || info.overageStatus === 'allowed_warning');
 }
 
@@ -615,7 +618,7 @@ export function onExtraUsage(info: AnyMsg | undefined): boolean {
 // unifiedWindows (five_hour, seven_day and, for logins that have it,
 // seven_day_overage_included) though sdk.d.ts doesn't list
 // it; without it, the documented single rateLimitType and utilization.
-export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWindow[]; blocked?: boolean } | undefined {
+export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number } | undefined {
   if (!info || typeof info !== 'object') return undefined;
   const windows: UsageWindow[] = [];
   const unified = info.unifiedWindows;
@@ -641,6 +644,13 @@ export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWind
     return { windows };
   }
   if (!windows.length && typeof info.status !== 'string') return undefined;
+  // Rejected with no window at its limit to say when it ends (a
+  // rateLimitType not listed above, like "overage", or no utilization):
+  // the event's own reset does, or the block would never end, as a Claude
+  // login is never rechecked (UsageStore.record).
+  const resetsAt = info.resetsAt;
+  const unexplained = blocked && !windows.some((w) => w.remainingPercent < 1 && w.resetsAt);
+  if (unexplained && typeof resetsAt === 'number' && Number.isFinite(resetsAt) && resetsAt > 0) return { windows, blocked, blockedUntil: resetsAt * 1000 };
   return { windows, blocked };
 }
 

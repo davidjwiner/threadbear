@@ -264,6 +264,20 @@ impl TranscriptModel {
         self.first_seq > 1 && !self.known_start
     }
 
+    /// The message the thread started with, once the transcript reaches
+    /// back that far: a schedule's or another thread's message there sets
+    /// the thread up, so it stays open where later ones fold
+    /// (`UserMessage::folds`).
+    pub fn opening_message(&self) -> Option<&str> {
+        if self.has_older_events() {
+            return None;
+        }
+        self.items
+            .iter()
+            .find(|r| matches!(r.content, RowContent::User(_)))
+            .map(|r| r.id.as_str())
+    }
+
     /// A row in `rows` (shown in the list).
     pub fn row(&self, id: &str) -> Option<&Row> {
         self.index.get(id).map(|&i| &self.rows[i])
@@ -1351,11 +1365,17 @@ impl TranscriptModel {
                     if let RowContent::Tool(tool) = content {
                         if tool.result.is_none() {
                             tool.live_output.push_str(&delta);
-                            // Keep only the tail; it's a live peek, not the record.
-                            if tool.live_output.len() > 32_768 {
-                                let count = tool.live_output.chars().count();
-                                tool.live_output =
-                                    tool.live_output.chars().skip(count - 16_384).collect();
+                            // Keep only the last 16 KB, from a character's
+                            // start; it's a live peek, not the record. (It
+                            // took a character count from that byte limit,
+                            // which wrapped when the characters were wide.)
+                            let live = &mut tool.live_output;
+                            if live.len() > 32_768 {
+                                let mut cut = live.len() - 16_384;
+                                while !live.is_char_boundary(cut) {
+                                    cut += 1;
+                                }
+                                live.drain(..cut);
                             }
                         }
                     }

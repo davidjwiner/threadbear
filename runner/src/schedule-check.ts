@@ -18,17 +18,18 @@
 // again. A restart landing between the check and the send would otherwise
 // lose it: the next runner's check finds nothing new (6 Nov 2026, schedule
 // 54f11e8a in a handover).
-import crypto from 'node:crypto';
-import fs from 'node:fs';
+import fs, { digestOf } from './trusted-fs.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { sleepClock } from './awake-timer.ts';
 import { atomicWriteFileSync } from './fsutil.ts';
 import { realpath, repoTop } from './module-scan.ts';
 import { IS_WINDOWS } from './platform.ts';
 import { killGroup } from './proc.ts';
 import { safeStart, safeStartOfPartial } from './safe-cut.ts';
 import { DIRECT_SHELL_BUILTINS, executableAliasProblem, resolveProgramOnPath, sanitizeExecutionEnv } from './script-trust.ts';
+import { startupEnv } from './startup-env.ts';
 import { plainShell } from './system-tools.ts';
 
 // How long a check may run unless its schedule says (checkTimeoutSecs),
@@ -50,7 +51,7 @@ export function checkStateFile(home: string, scheduleId: string): string {
 // check neither sends it nor writes over it, and it's sent if that check
 // is put back.
 export function keptCheckFile(home: string, scheduleId: string, check: string): string {
-  const hash = crypto.createHash('sha256').update(check).digest('hex').slice(0, 12);
+  const hash = digestOf('sha256', check).slice(0, 12);
   return path.join(home, 'schedule-checks', `${scheduleId}.${hash}.kept.json`);
 }
 
@@ -141,6 +142,19 @@ export function markCheckRunning(home: string, scheduleId: string, at: number, l
 export function checkLimitMs(checkTimeoutSecs: unknown): number {
   if (typeof checkTimeoutSecs !== 'number' || !(checkTimeoutSecs > 0)) return CHECK_TIMEOUT_MS;
   return Math.min(checkTimeoutSecs, MAX_CHECK_TIMEOUT_SECS) * 1000;
+}
+
+// Moves this process's marker on by time the Mac slept mid-check, so it
+// stays live as long as the check's awake-time limit does (runCheck).
+function pushMarkerOn(home: string, scheduleId: string, sleptMs: number): void {
+  const file = runningCheckFile(home, scheduleId);
+  const m = readMarker(file);
+  if (m?.pid !== process.pid || typeof m.at !== 'number') return;
+  try {
+    atomicWriteFileSync(file, JSON.stringify({ ...m, at: m.at + sleptMs }), 0o600);
+  } catch {
+    // Another process just can't see it's still running.
+  }
 }
 
 export function clearCheckRunning(home: string, scheduleId: string): void {
@@ -270,7 +284,8 @@ export function prepareCheckSpawn(p: {
   const cwd = fs.existsSync(p.cwd) ? p.cwd : undefined;
   const top = cwd ? repoTop(realpath(cwd)) : realpath(p.home);
   const home = os.homedir();
-  const baseEnv = p.env ?? process.env;
+  // The environment as it was before any patch's code ran (Daybreak 221).
+  const baseEnv = p.env ?? startupEnv();
   const sanitized = sanitizeExecutionEnv(baseEnv, { home, top });
   const env: NodeJS.ProcessEnv = {
     ...(sanitized as NodeJS.ProcessEnv),
@@ -318,7 +333,7 @@ export function prepareCheckSpawn(p: {
   return { bin: shell, args: [...shellArgs, p.command], cwd, env };
 }
 
-export function runCheck(p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }): Promise<CheckResult> {
+export function runCheck(p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; clock?: { now(): number; slept(): number } }): Promise<CheckResult> {
   const state = checkStateFile(p.home, p.scheduleId);
   try {
     fs.mkdirSync(path.dirname(state), { recursive: true });
@@ -356,11 +371,28 @@ export function runCheck(p: { command: string; cwd: string; home: string; schedu
     };
     child.stdout?.on('data', take);
     child.stderr?.on('data', take);
-    const timer = setTimeout(() => {
+    const limit = p.timeoutMs ?? CHECK_TIMEOUT_MS;
+    const timeOut = () => {
       if (child.pid && !killGroup(child.pid, 'SIGKILL')) child.kill('SIGKILL');
       // Says how to give it longer, for the agent that reads it.
-      finish({ ok: false, output: clip(out, cutFront), why: `it took longer than ${Math.round((p.timeoutMs ?? CHECK_TIMEOUT_MS) / 1000)} seconds; the schedule's checkTimeoutSecs can give it up to ${MAX_CHECK_TIMEOUT_SECS}` });
-    }, p.timeoutMs ?? CHECK_TIMEOUT_MS);
+      finish({ ok: false, output: clip(out, cutFront), why: `it took longer than ${Math.round(limit / 1000)} seconds; the schedule's checkTimeoutSecs can give it up to ${MAX_CHECK_TIMEOUT_SECS}` });
+    };
+    // Only awake time counts: on a Mac setTimeout runs on through sleep, and
+    // a check begun in a dark wake timed out on waking (red-watch, 7 Dec 2026).
+    const clock = p.clock ?? sleepClock();
+    const at = clock.now();
+    const sleptAtStart = clock.slept();
+    const arm = (ms: number): NodeJS.Timeout =>
+      setTimeout(() => {
+        const slept = clock.slept() - sleptAtStart;
+        const awake = clock.now() - at - slept;
+        if (awake >= limit) return timeOut();
+        pushMarkerOn(p.home, p.scheduleId, slept - pushed);
+        pushed = slept;
+        timer = arm(limit - awake);
+      }, ms);
+    let pushed = 0;
+    let timer = arm(limit);
     child.on('error', (e) => finish({ ok: false, output: clip(out, cutFront), why: e.message }));
     child.on('close', (code, signal) => {
       if (code === 0) finish({ ok: true, output: clip(out, cutFront) });

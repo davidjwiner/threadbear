@@ -1084,6 +1084,8 @@ export const sleepIdleBoxes = machines.internalMutation({
 });
 
 // A command waiting for, or being run by, the box's runner: a reason to stay up. Its own save isn't.
+// One whose phone was signed out counts too, until the sweeps fail it (sync.ts dropSenderCommands:
+// at once on a revoke, within the hour on an expiry): one read a box keeps a page of boxes cheap.
 async function waitingFor(ctx: MutationCtx, runnerId: string): Promise<boolean> {
   for (const state of ['pending', 'taken'] as const) {
     for await (const c of ctx.db.query('commands').withIndex('by_runner_state', (q) => q.eq('runnerId', runnerId).eq('state', state))) if (c.kind !== 'save') return true;
@@ -1908,7 +1910,9 @@ export const forgetBox = machines.internalMutation({
     }
     if ((await boxMachine.send(machineCtx, boxId, { type: 'PURGE' })).status !== 'done') return null;
     const grant = await ctx.db.query('boxTokenGrants').withIndex('by_box', (q) => q.eq('boxId', boxId)).unique();
-    if (grant) await grantMachine.purge(machineCtx, grant._id);
+    // A grant is never final (both its states take events): it goes with
+    // its box, forced, or the purge would throw and undo the whole step.
+    if (grant) await grantMachine.purge(machineCtx, grant._id, { force: true });
     await boxMachine.purge(machineCtx, boxId);
     // Its storage count too: a box's runner id is never anyone else's
     // (purgeStep), so nothing goes on from it (purgeRunnerRows keeps it for

@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { backAt, loginOk, pickInPool, roomWord, standInFor } from '../../src/pools.ts';
-import { readLoginProfile } from '../../src/accounts.ts';
+import { readLoginProfile, readSettingsModel } from '../../src/accounts.ts';
 import { pickAccount } from '../../src/usage.ts';
 import type { Account } from '../../src/protocol.ts';
 
@@ -174,6 +174,42 @@ test('a login is plan-ended when its cached profile says the free plan, or a per
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('a login profile is parsed again only once its file changes', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-memo-'));
+  const file = path.join(dir, '.claude.json');
+  const write = (email: string) => fs.writeFileSync(file, JSON.stringify({ oauthAccount: { emailAddress: email } }));
+  write('a@example.com');
+  const reads = t.mock.method(fs, 'readFileSync');
+  try {
+    // Just written: read every time, never kept.
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.equal(reads.mock.callCount(), 2);
+    // An hour on, the file has settled: read once more, then kept.
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 3_600_000 });
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.equal(reads.mock.callCount(), 3);
+    // What it hands back is a copy: changing it changes nothing kept.
+    readLoginProfile(file)!.email = 'changed@example.com';
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    // The same path read as settings is kept apart from the profile.
+    assert.equal(readSettingsModel(file), undefined);
+    // Written again: its size and times moved, so it's read again.
+    write('bb@example.com');
+    assert.deepEqual(readLoginProfile(file), { email: 'bb@example.com' });
+    // A read that fails isn't kept: the next one tries again.
+    write('ccc@example.com');
+    reads.mock.mockImplementationOnce(() => {
+      throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+    }, reads.mock.callCount());
+    assert.equal(readLoginProfile(file), undefined);
+    assert.deepEqual(readLoginProfile(file), { email: 'ccc@example.com' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("list_accounts' words: signed out, ending within three days, or nothing", () => {
   const when = (s: string) => s.slice(0, 10);
   assert.match(signInWords({ signedOut: true }, NOW, when), /^signed out/);
@@ -326,6 +362,24 @@ test('Codex refusals are tracked as signedOut, clear when auth.json mtime update
 
   state.stop();
   restarted.stop();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+// THREADBEAR-3T: a limits read's 401 counts a Codex login signed out, but not
+// when `codex login` wrote auth.json while that read was out.
+test('a Codex refusal from a request that started before the latest sign-in is ignored', () => {
+  const clock = new FakeClock(NOW);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-since-'));
+  const authFile = path.join(root, 'auth.json');
+  fs.writeFileSync(authFile, '{}');
+  fs.utimesSync(authFile, new Date(NOW - 10_000), new Date(NOW - 10_000));
+  const codexMain: Account = { id: 'codex-main', provider: 'codex', title: 'Codex · main', configDir: root };
+  const state = new SignInState({ claudePath: '/bin/claude', accounts: () => [codexMain], env: () => ({}), clock, log: nullLogger, exec: async () => '{}' });
+  assert.equal(state.noteRefused('codex-main', undefined, NOW - 20_000), false);
+  assert.equal(state.view(codexMain).signedOut, undefined, 'signed in after the read started');
+  assert.equal(state.noteRefused('codex-main', undefined, NOW - 5_000), true);
+  assert.equal(state.view(codexMain).signedOut, true, 'the sign-in is older than the read');
+  state.stop();
   fs.rmSync(root, { recursive: true, force: true });
 });
 

@@ -46,8 +46,8 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   to three) are where to go to do it or judge it, `{ title, url }`: a web
   page (`http(s)://`), a file or folder on Mike's Mac (`file://`, an
   absolute or `~` path), or `review:<id>`, one of the thread's design
-  reviews (the id `show_options` returned, letters, digits and dashes);
-  anything else is dropped. The app shows a
+  reviews (the id `show_options` returned, letters, digits and dashes), or
+  `thread:<id>` (a whole id); anything else is dropped. The app shows a
   picture, PDF, text file or page in the pane, opens a review's window as
   its card does, and opens anything else (a
   folder, a `.tandem` project) in its own app. A review link has no
@@ -174,15 +174,16 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   left out. Called again, it's taken as it is. Nothing reaches the app. It
   can't tell whether the turn tried, as turns are busy with other work, so it
   asks; and it can't see a hand-over written as plain prose off the card.
-- **A card in plain words.** A card with answers to pick from is refused once
-  a turn too, with an error result that starts `Not ended: read this card as
-  the user will` (`plainCardNudge`), asking the agent to reread its question,
-  labels and `does` lines as someone who hasn't seen its working or the files
-  it links, and reword any name it coined. Called again, it's taken as it is.
-  A card that links a show_options review (`review:`) is left alone, as
-  lettered mockups are fine there. Nothing reaches the app. It's a note, not
-  a line in the description: in replays of cards Mike couldn't follow, the
-  line changed nothing and the note rewrote every one.
+- **A card in plain words.** A card with answers to pick from, or a Done card
+  (`needs: "nothing"`) with `next` rows, is refused once a turn too, starting
+  `Not ended: read this card as the user will` (`plainCardNudge`), asking the
+  agent to reread its question, labels and `does` lines (or its `next` rows:
+  no jargon, coined names, unexplained follow-ups, or filler) and reword them
+  plainly. A card with three or more answers (`picksFromSeveral`) is asked
+  first for a worked example of each in `show_options`, when the pick is how
+  something looks or behaves; one offering the picture after the pick
+  (`defersPicture`), for rough versions first. Called again, it's taken as it
+  is. A card linking `review:` or a local page is left alone.
 - **Done in a project still going.** A Done card (`needs: "nothing"`) in a
   thread Mike started (no `startedBy`) that's in a project not archived is
   refused once a turn, with an error result that starts `Not ended: this
@@ -526,7 +527,9 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   `approval.requested` is ever sent. Anything else (`ask`, unreadable, the
   call failing, a private folder, input over 40,000 characters) puts the
   card up as before, after a `system.note` with the reviewer's reason when
-  it gave one. The answer must be that JSON object alone (a code fence at
+  it gave one. A call that timed out says so instead ("The reviewer ran out
+  of time, so this one's up to you."), and one that failed "The reviewer
+  couldn't run, so this one's up to you.", so neither reads as a doubt. The answer must be that JSON object alone (a code fence at
   most) with a non-empty `why`. The thread stays `running` while the
   reviewer thinks, and the call sits in `rt.reviews`: Stop or the turn
   ending answers it `expired` at once, and a message from Mike `deny`
@@ -550,7 +553,8 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   in one update. When the reviewer left a card for
   Mike with a reason and he says no (Deny, or writing instead), the
   answer carries it as `reviewer`, which the agent is told after the
-  denial, so it can tell him why he was asked.
+  denial, so it can tell him why he was asked (for a timeout or failure, that
+  the reviewer couldn't judge it).
 - **Review by another lab** (`Settings.labReview`, on unless
   `runner.json` has `"labReview": false`, Settings > General > Code
   review; `runner/src/runner/lab-review.ts`. An experiment from 6 Nov
@@ -602,7 +606,7 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   characters) comes back as an `origin: "runner"` message asking it to
   fix what holds up, naming any files the review edited, and the review
   thread is archived (`archivedBy: "threadbear"`). With no login to
-  review on, a note says so, once until the next message. A runner that
+  review on, a note says so, once until the next message. One out of usage hands the round on (lab-review.ts, replaceReviewer). A runner that
   is draining (Handovers), restarting or stopping makes no threads, so it records
   `labReviewOwed: { turnId, seq, reply? }` in thread.json instead (`seq`:
   where that turn's events end, which its diff is read back from), and the
@@ -632,35 +636,32 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   (`labReview` in thread.json, cleared with `labReviews`), numbered on
   from earlier rounds' (`ReviewFinding.id`, stable), and its wake
   message lists them by number and asks for an answer to each in its
-  own `end_turn`: `{ id, outcome: "fixed" | "disputed" | "left", note? }`.
-  Until it gives one for every finding of the round, with a note on each
-  disputed one and `needs: "you"` with an ask for any left (with no
-  ask, no card would show it), its `end_turn` is
-  refused (`Not ended: the review`, at most twice a turn, then taken as
-  it is, as a session holding the older form of the tool can't send
-  them). The turn that answers carries the ledger on its
-  `turn.completed` as `review`:
+  own `end_turn`: `{ id, outcome: "fixed" | "disputed" | "left" | "parked", note? }`.
+  `parked` (5 Dec 2026): true, but there before the change in code it didn't touch, so not fixed; its note tells Mike what it is.
+  The reviewer's verdict gives each finding's `cause` (`"change"` or `"before"`, kept in the runner's ledger only), and one marked `"change"` can't be parked.
+  Until it gives one for every finding of the round, with a note on each disputed or parked one and `needs: "you"` with an ask for any left
+  (with no ask, no card would show it), its `end_turn` is refused (`Not ended: the review`, at most twice a turn, then taken as it is,
+  as a session holding the older form of the tool can't send them). The turn that answers carries the ledger on its `turn.completed` as `review`:
 
   ```ts
   type ReviewFinding = { id: number, round: number, severity: "high" | "medium" | "low",
-    claim: string, where?: string, case?: string, outcome?: "fixed" | "disputed" | "left", note?: string,
+    claim: string, where?: string, case?: string, outcome?: "fixed" | "disputed" | "left" | "parked", note?: string,
     by?: string /* which of a panel found it */ }
   type LabReviewLedger = { reviewer: string /* "Codex (codex-1)"; a panel's names joined with ", " */, independent: boolean,
     rounds: number, threadId: string /* the latest round's review thread (a panel's first) */, passed: boolean,
     panel?: { reviewer: string, threadId: string, independent: boolean }[] /* the latest round's, when several reviewed at once */,
     unstructured?: true /* a round gave no verdict: its reply is all there is */,
-    unchecked?: true /* fixes in the last round, which no review looked at */,
+    unchecked?: true /* fixes no review looked at: the last round's */,
     findings: ReviewFinding[] }
   ```
 
-  A message that isn't Mike's (another thread's, a schedule's) doesn't
-  clear a ledger whose findings wait for answers; his does. A finding it
-  fixed gets another round on that turn's change whatever its size and
-  whatever it touched (the 5-line minimum and the docs exception don't
-  apply), with the earlier
-  findings and answers in the brief, so the reviewer checks the fixes
-  and the disputes; a round that finds nothing passes and the agent
-  finishes. Disputed or left alone start no round. The ledger is drawn
+  A message that isn't Mike's (another thread's, a schedule's) doesn't clear a ledger whose findings wait for answers; his does.
+  A finding it fixed gets another round on that turn's change whatever its size and whatever it touched (the 5-line minimum and the docs
+  exception don't apply), with the earlier findings and answers in the brief, so the reviewer checks the fixes, the disputes and what was parked;
+  a round that finds nothing passes and the agent finishes. Disputed, left or parked alone start no round. A fix round keeps the kind of review
+  round 1 had (one reviewer stays one). All rounds' fixes together may come to as many lines as the change round 1 reviewed (50 at least; the wake
+  message says how many are left): past that `end_turn` is refused the same way until it asks Mike, and a turn taken anyway gets no further round,
+  a `Not reviewed again` note and `unchecked`. A client that doesn't know `parked` draws it as no answer, answered. The ledger is drawn
   as a quiet row in the transcript, over the turn's reply (under its
   folded work), on this runner's own threads; it was on the done card
   until Mike moved it, 12 Nov 2026, as it happens in the background.
@@ -740,9 +741,9 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   entry can be `{ thread, until }` instead of an id: `until` (up to 200
   characters, read on after "until": "it reports the I/O saving") is what
   it waits for that thread to have done. Such a wait ignores finishes and
-  is done when a librarian look at that thread says it's `met` (see the
-  librarian's `waited-on` look), or the thread is archived or deleted;
-  the wake-up message quotes `until` and the librarian's reason. The
+  is done when a librarian look at that thread says it's `met` from what it
+  has said since the `end_turn` that stands (the entry's `seq`; see the
+  librarian's `waited-on` look), or the thread is archived or deleted. The
   handler refuses its own id, an archived thread, an unknown id and
   `needs: "you"`; one gone by the time the turn ends is left out with a
   note, and if none are left the thread stays in the inbox. Any refused

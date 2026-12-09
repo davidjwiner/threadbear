@@ -26,13 +26,13 @@ import {
   withShortLivedProcess,
   type AppServerOptions,
   type AppServerTimings,
-  type OversizedLine,
 } from './appserver.ts';
 import { runsAsCodeByName } from '../../code-writes.ts';
+import { exposure } from '../../patch-exposure.ts';
 import { hookTrust, sameHome, shareCodexHome, type MainHook } from '../../codex-home-share.ts';
-import { CodexApprovals, type OpenMcpCall } from './approvals.ts';
+import { CodexApprovals, type OpenMcpCall, type TrackedFileChange } from './approvals.ts';
 import { CodexTools, dynamicToolSpecs, toolGuidance, type ToolDefinition } from './tools.ts';
-import { CodexNormalizer, errorKind, limitsFromAccount, limitsFromRateLimits } from './normalize.ts';
+import { CodexNormalizer, errorKind, isCodexAuthError, limitsFromAccount, limitsFromRateLimits } from './normalize.ts';
 import { placePictures } from '../../pictures.ts';
 import { parseCommand, type SlashCommand } from '../../slash-commands.ts';
 import { ARCHIVE_READ_TOOL_NAMES } from '../../coordinator-policy.ts';
@@ -335,10 +335,23 @@ export class CodexAdapter implements AgentAdapter {
         const deadline = new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('account/rateLimits/read took too long')), READ_LIMITS_TIMEOUT_MS);
         });
+        const read = () => p.request<GetAccountRateLimitsResponse>('account/rateLimits/read', null);
+        // An expired access token: this read doesn't renew it (a turn does),
+        // and a login held out of room runs no turns (THREADBEAR-3T), so ask
+        // Codex to refresh it and read once more. A refresh that fails throws
+        // its own error: a spent refresh token's says so (limit-recheck counts
+        // the login signed out, for a day), and one from being offline doesn't.
+        // Refused again after a refresh, the second read's 401 does the same.
+        const readRenewing = () =>
+          read().catch(async (e: unknown) => {
+            if (!isCodexAuthError(String(e))) throw e;
+            await p.request('account/read', { refreshToken: true });
+            return read();
+          });
         try {
           const [rateLimits, acct] = await Promise.race([
             Promise.all([
-              p.request<GetAccountRateLimitsResponse>('account/rateLimits/read', null),
+              readRenewing(),
               p.request<GetAccountResponse>('account/read', {}).catch(() => null),
             ]),
             deadline,
@@ -634,6 +647,9 @@ type ActiveTurn = {
   // turn/start answer from the first Codex turn cannot overwrite the follow-up's
   // codexTurnId or state.
   attempt: number;
+  // The folder Codex is executing this turn in (setCwd updates this.cwd for the
+  // next turn, not the active one).
+  cwd: string;
 };
 
 type State = 'starting' | 'ready' | 'turnPending' | 'turnActive' | 'closing' | 'closed';
@@ -660,6 +676,11 @@ export class CodexSession implements AgentSession {
   // or with turn/steer in flight), mapped to how many end_turn calls were
   // refused for each (capped at UNREAD_REFUSALS, like ClaudeSession).
   private notDelivered = new Map<UserInput, number>();
+  // What Stop dropped from a turn ended by closing the process (turnCompleted).
+  private droppedAtExit: string[] = [];
+  // The input a turn is starting with, until Codex answers its turn/start:
+  // it may wait for the folder's skills first (Codex's fifth review).
+  private starting?: UserInput;
   private early: [string, unknown][] = []; // thread traffic before the thread id is known
   private unknown = new Map<string, [string, unknown][]>(); // traffic from threads being looked up
   private resumePending = false;
@@ -671,6 +692,7 @@ export class CodexSession implements AgentSession {
   private waitTimers: NodeJS.Timeout[] = [];
   private rules: Set<string>;
   private itemPaths = new Map<string, string[]>();
+  private itemChanges = new Map<string, TrackedFileChange>();
   private openMcpCalls = new Map<string, OpenMcpCall>();
   // Settings applied on the next turn/start.
   private model?: string;
@@ -743,15 +765,25 @@ export class CodexSession implements AgentSession {
     this.approvals = new CodexApprovals({
       log: deps.log,
       label: opts.threadId,
-      reply: (id, result) => this.proc.respond(id, result),
+      reply: (id, result) => {
+        if (this.mode !== 'full' && grantsWrites(result)) this.exposeTurn();
+        this.proc.respond(id, result);
+      },
       replyError: (id, code, message) => this.proc.respondError(id, code, message),
       requestApproval: (req) => this.sink.requestApproval(req),
       requestQuestion: (req) => this.sink.requestQuestion(req),
       rules: () => this.rules,
       addRules: (rules) => this.addRules(rules),
+      planFirst: () => this.mode === 'plan',
       note: (text) => this.sink.output({ kind: 'event', event: { type: 'system.note', text } }),
       cwd: () => this.cwd,
+      turnCwd: (turnId) => {
+        if (!turnId || !this.turn || this.turn.codexTurnId !== turnId) return undefined;
+        return this.turn.cwd;
+      },
+      activeTurnCwd: () => (this.turn?.codexTurnId ? this.turn.cwd : undefined),
       itemPaths: (id) => this.itemPaths.get(id),
+      itemChanges: (id) => this.itemChanges.get(id),
       openMcpCalls: (server, tool) => [...this.openMcpCalls.values()].filter((c) => c.server === server && c.tool === tool),
       runsAsCode: (file) => runsAsCodeByName(file) || (opts.runsAsCode?.(file) ?? false),
       callTool: async (params, o) => {
@@ -762,6 +794,7 @@ export class CodexSession implements AgentSession {
       },
       now: this.now,
       fullAccess: () => this.opts.coordinator?.role !== 'coordinator' && this.mode === 'full',
+      grantedRoot: () => this.exposeSession(),
       ...(opts.coordinator
         ? {
             coordinatorRole: opts.coordinator.role,
@@ -971,6 +1004,9 @@ export class CodexSession implements AgentSession {
 
   private route(method: string, params: unknown): void | Promise<void> {
     const p = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>;
+    // An oversized line's scraped threadId/itemId can come from a diff body, so
+    // invalidate every in-flight fileChange before routing by threadId.
+    if (method === OVERSIZED_LINE) this.invalidateAllItemChanges();
     if (method === 'serverRequest/resolved') return this.approvals.resolved(p.requestId as RequestId);
     let tid = typeof p.threadId === 'string' ? p.threadId : undefined;
     if (method === 'thread/started') tid = (p.thread as { id?: string } | undefined)?.id;
@@ -1016,6 +1052,16 @@ export class CodexSession implements AgentSession {
 
   private child(childId: string, method: string, p: Record<string, unknown>): void {
     this.learnChildren(method, p);
+    // A subagent still running when the parent's turn ends keeps the
+    // window open until it's done.
+    if (method === 'turn/started') this.busyChildren.add(childId);
+    else if (method === 'turn/completed') {
+      this.busyChildren.delete(childId);
+      if (!this.busyChildren.size && !this.turn) this.endTurnWindow();
+    }
+    // A subagent's call to another server's tool runs as you too.
+    const item = p.item as { type?: unknown; server?: unknown } | undefined;
+    if (method === 'item/started' && item?.type === 'mcpToolCall' && item.server !== 'threadbear' && this.mode !== 'full') this.exposeTurn();
     const outs = this.normalizer.handle(method, p, { childThreadId: childId });
     // A child's turns are never this thread's turns.
     this.emit(outs.filter((o) => o.kind !== 'result' && o.kind !== 'cliTurn'));
@@ -1071,30 +1117,98 @@ export class CodexSession implements AgentSession {
   }
 
   // What the session needs to know about its own items: which commands are
-  // open (to stop them after an interrupt) and which paths an edit touches
-  // (for the approval card's title).
+  // open (to stop them after an interrupt) and which paths/diffs an edit
+  // touches (for the approval card's title and Auto's card reviewer).
   private trackItem(method: string, p: Record<string, unknown>): void {
+    if (method === 'item/fileChange/patchUpdated') {
+      const id = typeof p.itemId === 'string' ? p.itemId : undefined;
+      if (!id) return;
+      const turnId = typeof p.turnId === 'string' ? p.turnId : undefined;
+      const prev = this.itemChanges.get(id);
+      if (!prev) {
+        // Missed item/started: patchUpdated only carries updated paths, not the whole patch.
+        this.itemPaths.delete(id);
+        this.itemChanges.set(id, { changes: [], version: 1, valid: false, ...(turnId ? { turnId } : {}) });
+        if (this.itemChanges.size > 200) this.itemChanges.delete(this.itemChanges.keys().next().value!);
+        return;
+      }
+      const turnMismatch = Boolean(turnId && prev.turnId && turnId !== prev.turnId);
+      if (!Array.isArray(p.changes) || turnMismatch) {
+        this.itemPaths.delete(id);
+        this.itemChanges.set(id, { changes: prev.changes, version: prev.version + 1, valid: false, ...(prev.turnId ? { turnId: prev.turnId } : {}) });
+        return;
+      }
+      const next = [...prev.changes];
+      let valid = prev.valid;
+      for (const u of p.changes) {
+        const up = u && typeof u === 'object' ? (u as { path?: unknown }).path : undefined;
+        if (typeof up !== 'string' || !up) {
+          valid = false;
+          continue;
+        }
+        const matches = next.reduce<number[]>((acc, cur, idx) => {
+          if (cur && typeof cur === 'object' && (cur as { path?: unknown }).path === up) acc.push(idx);
+          return acc;
+        }, []);
+        if (matches.length === 1) next[matches[0]!] = u;
+        else if (matches.length === 0) next.push(u);
+        else valid = false;
+      }
+      this.itemChanges.set(id, { changes: next, version: prev.version + 1, valid, ...(prev.turnId ? { turnId: prev.turnId } : {}) });
+      if (valid) {
+        this.itemPaths.set(id, extractChangePaths(next));
+        if (this.itemPaths.size > 200) this.itemPaths.delete(this.itemPaths.keys().next().value!);
+      } else {
+        this.itemPaths.delete(id);
+      }
+      return;
+    }
     if (method !== 'item/started' && method !== 'item/completed') return;
-    const item = p.item as { type?: string; id?: string; changes?: { path?: unknown; kind?: { move_path?: unknown } }[]; server?: unknown; tool?: unknown; arguments?: unknown } | undefined;
+    const item = p.item as { type?: string; id?: string; changes?: unknown[]; server?: unknown; tool?: unknown; arguments?: unknown } | undefined;
     if (!item || typeof item.id !== 'string') return;
     if (item.type === 'commandExecution') {
       if (method === 'item/started') this.turn?.openCommands.add(item.id);
       else this.turn?.openCommands.delete(item.id);
-    } else if (item.type === 'fileChange' && method === 'item/started' && Array.isArray(item.changes)) {
-      // A rename's new name too: a file moved to .threadbear/patches is
-      // written there (code-writes.ts).
-      this.itemPaths.set(item.id, item.changes.flatMap((c) => [c?.path, c?.kind?.move_path]).filter((x): x is string => typeof x === 'string' && x !== ''));
-      if (this.itemPaths.size > 200) this.itemPaths.delete(this.itemPaths.keys().next().value!);
+    } else if (item.type === 'fileChange') {
+      if (method === 'item/started') {
+        const turnId = typeof p.turnId === 'string' ? p.turnId : undefined;
+        if (Array.isArray(item.changes)) {
+          // A rename's new name too: a file moved to .threadbear/patches is
+          // written there (code-writes.ts).
+          this.itemPaths.set(item.id, extractChangePaths(item.changes));
+          if (this.itemPaths.size > 200) this.itemPaths.delete(this.itemPaths.keys().next().value!);
+          const prev = this.itemChanges.get(item.id);
+          this.itemChanges.set(item.id, { changes: item.changes, version: (prev?.version ?? 0) + 1, valid: true, ...(turnId ? { turnId } : {}) });
+          if (this.itemChanges.size > 200) this.itemChanges.delete(this.itemChanges.keys().next().value!);
+        } else {
+          this.itemPaths.delete(item.id);
+          const prev = this.itemChanges.get(item.id);
+          this.itemChanges.set(item.id, { changes: [], version: (prev?.version ?? 0) + 1, valid: false, ...(turnId ? { turnId } : {}) });
+          if (this.itemChanges.size > 200) this.itemChanges.delete(this.itemChanges.keys().next().value!);
+        }
+      } else {
+        this.itemChanges.delete(item.id);
+        this.itemPaths.delete(item.id);
+      }
     } else if (item.type === 'mcpToolCall') {
       if (method === 'item/started') {
         if (typeof item.server === 'string' && typeof item.tool === 'string') {
           this.openMcpCalls.set(item.id, { itemId: item.id, server: item.server, tool: item.tool, arguments: item.arguments });
+          // Another server's tool runs as you, outside Codex's sandbox.
+          if (this.mode !== 'full' && item.server !== 'threadbear') this.exposeTurn();
           if (this.openMcpCalls.size > 200) this.openMcpCalls.delete(this.openMcpCalls.keys().next().value!);
         }
       } else {
         this.openMcpCalls.delete(item.id);
       }
     }
+  }
+
+  private invalidateAllItemChanges(): void {
+    for (const [k, prev] of this.itemChanges) {
+      this.itemChanges.set(k, { changes: prev.changes, version: prev.version + 1, valid: false, ...(prev.turnId ? { turnId: prev.turnId } : {}) });
+    }
+    this.itemPaths.clear();
   }
 
   private toNormalizer(method: string, params: unknown): void {
@@ -1117,14 +1231,14 @@ export class CodexSession implements AgentSession {
     const tid = (params as { threadId?: unknown } | undefined)?.threadId ?? (params as { conversationId?: unknown } | undefined)?.conversationId;
     // Everything on this connection belongs to this session; anything not
     // from its own thread came from a subagent.
-    const fromChild = typeof tid === 'string' && Boolean(this.threadId) && tid !== this.threadId;
+    const fromChild = !this.threadId || typeof tid !== 'string' || !tid || tid !== this.threadId;
     this.approvals.handle(id, method, params, { fromChild });
   }
 
   // ---- Turns
 
   private newTurn(o: { ids: string[]; own: boolean; codexTurnId?: string }): ActiveTurn {
-    return { ...o, startedAt: this.now(), interruptRequested: false, steerQueue: [], steers: [], ending: false, dropped: [], openCommands: new Set(), attempt: 0 };
+    return { ...o, startedAt: this.now(), interruptRequested: false, steerQueue: [], steers: [], ending: false, dropped: [], openCommands: new Set(), attempt: 0, cwd: this.sentCwd };
   }
 
   // Messages waiting for a turn/start, kept in the order they were sent:
@@ -1141,7 +1255,9 @@ export class CodexSession implements AgentSession {
 
   private notePending(input: UserInput): void {
     this.notDelivered.set(input, 0);
-    while (this.notDelivered.size > 50) this.notDelivered.delete(this.notDelivered.keys().next().value!);
+    // Far more than a turn is sent, so a restricted one still waiting isn't
+    // pushed out of unstarted() by those after it (Codex's third review).
+    while (this.notDelivered.size > 1000) this.notDelivered.delete(this.notDelivered.keys().next().value!);
   }
 
   // Whether a steered or queued message has not yet been acknowledged by Codex
@@ -1155,6 +1271,15 @@ export class CodexSession implements AgentSession {
       unread = true;
     }
     return unread;
+  }
+
+  // Held ones start a turn at the mode it has then (turnParams), and so
+  // may one waiting to steer or whose steer Codex hasn't answered yet
+  // (refused, it's held): each until Codex has taken it.
+  unstarted(): string[] {
+    const ids = new Set<string>();
+    for (const m of [...this.held, ...(this.starting ? [this.starting] : []), ...(this.turn?.steerQueue ?? []), ...this.notDelivered.keys()]) if (m.id) ids.add(m.id);
+    return [...ids];
   }
 
   send(input: UserInput): void {
@@ -1209,7 +1334,7 @@ export class CodexSession implements AgentSession {
     if (input.id) params.clientUserMessageId = input.id;
     // Codex keeps the folder, model and effort set on a turn for the turns
     // after it, so each is sent when it's set (the folder only when it moved).
-    if (realOrSelf(this.cwd) !== realOrSelf(this.sentCwd)) params.cwd = this.cwd;
+    if (!this.sentCwd || realOrSelf(this.cwd) !== realOrSelf(this.sentCwd)) params.cwd = this.cwd;
     const model = this.model ?? (this.modelChanged ? this.opts.account.defaultModel : undefined);
     if (model) params.model = model;
     const effort = this.effort ?? (this.effortChanged ? this.ownEffort(model) : undefined);
@@ -1245,11 +1370,22 @@ export class CodexSession implements AgentSession {
     const params = this.turnParams(input);
     const sentBefore = this.sentCwd;
     if (params.cwd) this.sentCwd = params.cwd;
+    turn.cwd = this.sentCwd;
     const attempt = turn.attempt;
     this.normalizer.startingTurn?.(input.id);
-    this.commandOrTurn(input, params, sentBefore)
-      .then((res) => this.enqueue(() => this.turnStartAnswered(turn, attempt, res)))
-      .catch((e: unknown) => this.enqueue(() => this.turnStartFailed(turn, attempt, e)));
+    this.starting = input;
+    const started = () => {
+      if (this.starting === input) this.starting = undefined;
+    };
+    this.commandOrTurn(input, params, sentBefore, turn)
+      .then((res) => this.enqueue(() => {
+        started();
+        this.turnStartAnswered(turn, attempt, res);
+      }))
+      .catch((e: unknown) => this.enqueue(() => {
+        started();
+        this.turnStartFailed(turn, attempt, e);
+      }));
   }
 
   // A slash command Codex's terminal app would run, as the app-server call
@@ -1258,11 +1394,14 @@ export class CodexSession implements AgentSession {
   // is a turn/start, with the skill a /<skill> names added to it.
   // sentBefore: a folder move this turn would have carried isn't carried
   // by a compaction or review, so the next turn/start sends it.
-  private async commandOrTurn(input: UserInput, params: TurnStartParams, sentBefore: string): Promise<TurnStartResponse> {
+  private async commandOrTurn(input: UserInput, params: TurnStartParams, sentBefore: string, turn: ActiveTurn): Promise<TurnStartResponse> {
     const cmd = parseCommand(input.text);
     if (!cmd || !this.threadId) return this.turnStart(params);
     const name = cmd.name.toLowerCase();
-    if (name === 'compact' && params.cwd) this.sentCwd = sentBefore;
+    if (name === 'compact' && params.cwd) {
+      this.sentCwd = sentBefore;
+      turn.cwd = sentBefore;
+    }
     if (name === 'compact') {
       await this.proc.request('thread/compact/start', { threadId: this.threadId });
       // No turn in the answer; turn/started brings its id (turnStarted).
@@ -1277,6 +1416,9 @@ export class CodexSession implements AgentSession {
     }
     if (name === 'review') return this.turnStart(params);
     const skill = (await this.skillPaths()).get(cmd.name);
+    // Stopped while it waited for the skills: it never goes, as the
+    // thread may be raised once its turn has ended (Gemini's sixth review).
+    if (turn.interruptRequested) throw new Error('Stopped before the turn started.');
     if (skill) params.input = [{ type: 'skill', name: cmd.name, path: skill }, ...params.input];
     return this.turnStart(params);
   }
@@ -1339,6 +1481,12 @@ export class CodexSession implements AgentSession {
   private turnStartFailed(turn: ActiveTurn, attempt: number, e: unknown): void {
     if (this.turn !== turn || turn.attempt !== attempt || this.state === 'closing' || this.state === 'closed') return;
     if (e instanceof CodexExitedError) return; // the exit handler reports it
+    // If turn/started already confirmed this attempt, Codex accepted the turn
+    // (and its cwd) even though the RPC reply timed out: keep it alive.
+    if (turn.codexTurnId) return;
+    // Server acceptance of params.cwd is uncertain on timeout/failure: force
+    // the next turn/start to send cwd explicitly instead of assuming rollback.
+    this.sentCwd = '';
     const keepSteers = Boolean(turn.nudged && !turn.interruptRequested && turn.steerQueue.length);
     if (keepSteers) {
       this.held.unshift(...turn.steerQueue);
@@ -1347,6 +1495,10 @@ export class CodexSession implements AgentSession {
     }
     const steerIds = keepSteers ? [] : turn.steerQueue.map((m) => m.id).filter((x): x is string => Boolean(x));
     this.turn = undefined;
+    // The waits of messages held behind it end with it, as at
+    // turn/completed: left, they'd fail a later held message early and stop
+    // the next turn's own waits starting.
+    this.clearWaitTimers();
     this.state = 'ready';
     const error = errText(e);
     const kind = errorKind(undefined, error);
@@ -1443,6 +1595,31 @@ export class CodexSession implements AgentSession {
     turn.steers.push(done);
   }
 
+  // Below Full access, from the first thing in a turn that can write
+  // outside Codex's read-only sandbox (a command or edit allowed, extra
+  // filesystem access, another server's MCP tool) to the turn's end: a
+  // window patch trust watches (patch-exposure.ts), as what runs then runs
+  // as you and could write a patch folder.
+  private turnWindow: (() => void) | undefined;
+  private busyChildren = new Set<string>();
+  private exposeTurn(): void {
+    this.turnWindow ??= exposure().begin();
+  }
+  private endTurnWindow(): void {
+    this.turnWindow?.();
+    this.turnWindow = undefined;
+  }
+  // A folder made writable for the session (a grantRoot accepted below
+  // Full access): the rest of the session, until it exits, is a window.
+  private sessionWindow: (() => void) | undefined;
+  private exposeSession(): void {
+    this.sessionWindow ??= exposure().begin();
+  }
+  private endSessionWindow(): void {
+    this.sessionWindow?.();
+    this.sessionWindow = undefined;
+  }
+
   private async turnCompleted(p: TurnNotification): Promise<void> {
     const id = p?.turn?.id;
     const turn = this.turn;
@@ -1480,6 +1657,10 @@ export class CodexSession implements AgentSession {
       return;
     }
     this.turn = undefined;
+    // The window ends with the turn, once what it left open is stopped (an
+    // interrupted command) and no subagent of it still runs; a process
+    // that has to be ended closes it as it exits.
+    if (!endAfter && !this.busyChildren.size) this.endTurnWindow();
     this.openMcpCalls.clear();
     this.clearWaitTimers();
     this.emit(outs);
@@ -1487,6 +1668,8 @@ export class CodexSession implements AgentSession {
       // The runner's turn ends with the session (as interrupted, since Stop
       // was pressed), and the next message resumes in a fresh process.
       this.deps.log.warn('could not stop a command after an interrupt; ending the codex process', { threadId: this.opts.threadId });
+      // Its result isn't sent: the exit names what Stop dropped instead.
+      this.droppedAtExit = turn.dropped;
       this.state = 'closing';
       await this.finish();
       return;
@@ -1516,17 +1699,12 @@ export class CodexSession implements AgentSession {
     this.state = 'turnPending';
     this.sink.output({ kind: 'endTurnNudge' });
     const params = this.turnParams({ text: CODEX_END_TURN_NUDGE, images: [] });
-    const sentBefore = this.sentCwd;
     if (params.cwd) this.sentCwd = params.cwd;
+    turn.cwd = this.sentCwd;
     this.normalizer.startingTurn?.(undefined);
     this.turnStart(params)
       .then((res) => this.enqueue(() => this.turnStartAnswered(turn, attempt, res)))
-      .catch((e: unknown) =>
-        this.enqueue(() => {
-          if (this.turn === turn && turn.attempt === attempt) this.sentCwd = sentBefore;
-          this.turnStartFailed(turn, attempt, e);
-        }),
-      );
+      .catch((e: unknown) => this.enqueue(() => this.turnStartFailed(turn, attempt, e)));
   }
 
   // Fills in which runner messages the turn answered, and how many wait for
@@ -1705,6 +1883,14 @@ export class CodexSession implements AgentSession {
   private exited(error?: Error, failedStart = false): void {
     if (this.exitedCalled) return;
     this.exitedCalled = true;
+    // Messages it never took, and those Stop dropped, saved for the next
+    // one (SessionSink.exited). Not the one whose turn/start is still out:
+    // Codex may have taken it (turn/started, even a finished turn, can come
+    // before the answer: Codex's reviews), and replaying it would be worse.
+    const starting = this.starting?.id;
+    const unreceived = [...new Set([...this.unstarted(), ...(this.turn?.dropped ?? this.droppedAtExit)])].filter((id) => id !== starting);
+    this.endTurnWindow();
+    this.endSessionWindow();
     this.state = 'closed';
     this.clearWaitTimers();
     this.approvals.cancelAll();
@@ -1723,13 +1909,23 @@ export class CodexSession implements AgentSession {
       if (tail && !error.message.includes(tail)) error = new Error(`${error.message}\n${tail}`);
     }
     this.resolveExit();
-    this.sink.exited(error);
+    this.sink.exited(error, unreceived.length ? unreceived : undefined);
   }
 
   // For tests and E: the binary this session's process runs.
   get binaryPath(): string | undefined {
     return this.proc.binaryPath;
   }
+}
+
+function extractChangePaths(changes: unknown[]): string[] {
+  return changes
+    .flatMap((c) => {
+      if (!c || typeof c !== 'object') return [];
+      const row = c as { path?: unknown; kind?: { move_path?: unknown } };
+      return [row.path, row.kind?.move_path];
+    })
+    .filter((x): x is string => typeof x === 'string' && x !== '');
 }
 
 function fallbackResult(turn: TurnNotification['turn'], t: ActiveTurn, now: number): TurnResult {
@@ -1749,4 +1945,14 @@ function sleep(ms: number): Promise<void> {
 }
 
 // Re-exported for the runner's wiring and the tests.
-export type { OversizedLine };
+
+// Whether a reply to an approval lets something write outside Codex's
+// sandbox: an accept of a command or file change, or more filesystem access.
+function grantsWrites(result: unknown): boolean {
+  if (!result || typeof result !== 'object') return false;
+  const r = result as { decision?: unknown; permissions?: { fileSystem?: unknown } };
+  if ((result as { action?: unknown }).action === 'accept') return true;
+  if (typeof r.decision === 'string') return r.decision.startsWith('accept') || r.decision.startsWith('approved');
+  if (r.decision && typeof r.decision === 'object') return 'acceptWithExecpolicyAmendment' in r.decision;
+  return Boolean(r.permissions?.fileSystem);
+}

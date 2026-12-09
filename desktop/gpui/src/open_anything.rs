@@ -295,6 +295,11 @@ impl Threadbear {
             ));
         }
         pages.push(entry(
+            Page::Recipes,
+            "Recipes",
+            Some(ShortcutCommand::ShowRecipes),
+        ));
+        pages.push(entry(
             Page::Settings(None),
             "Settings",
             Some(ShortcutCommand::Settings),
@@ -307,14 +312,23 @@ impl Threadbear {
         if self.remote.all_runners.len() > 1 {
             pages.push(entry(Page::Runners, "Runners", None));
         }
+        // Each runner's screen, where it has one: a hand-written address, or
+        // its own shared screen, up (experiment runnerScreens).
+        for r in &self.remote.all_runners {
+            if threadbear_core::runners::has_screen(r) {
+                pages.push(entry(
+                    Page::Screen(r.id.clone()),
+                    &format!("{}'s screen", r.name),
+                    None,
+                ));
+            }
+        }
         pages
     }
 
     fn anything_catalog(&self) -> Catalog {
-        let plugins_on = self.agent_plugins_enabled();
         let tabs: Vec<(String, String)> = crate::settings_window::Tab::ALL
             .iter()
-            .filter(|t| **t != crate::settings_window::Tab::Plugins || plugins_on)
             .map(|t| (t.name().to_owned(), t.title().to_owned()))
             .collect();
         Catalog::new(
@@ -399,6 +413,7 @@ impl Threadbear {
             Page::Scheduled => Command::ShowScheduled,
             Page::Projects => Command::ShowProjects,
             Page::Librarian => Command::ShowLibrarian,
+            Page::Recipes => Command::ShowRecipes,
             Page::Settings(tab) => {
                 self.open_settings(
                     tab.as_deref()
@@ -411,6 +426,7 @@ impl Threadbear {
             Page::Updates => return self.show_activity_panel(shell::UPDATES, cx),
             Page::Connectors => return self.show_activity_panel(shell::CONNECTORS, cx),
             Page::Runners => return self.show_activity_panel(shell::RUNNERS, cx),
+            Page::Screen(id) => return self.open_runner_screen(&id, cx),
         };
         self.run_command(command, window, cx);
     }

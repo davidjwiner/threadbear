@@ -140,7 +140,7 @@ these strings, written from it. Its one state runners don't see is
   returns, and
   `threads.move` with that `previewId` (once only, for the same thread,
   runner and picks) starts the move with it as `expect`. Without one (the
-  Swift app, an older `tb`, `move_thread`) `threads.move` looks itself and
+  old Swift app, an older `tb`, `move_thread`) `threads.move` looks itself and
   binds to that, refusing a move with a problem, or one that would clone
   (a clone is shown first, in the Move sheet). T works the digest out
   again from the description on the row and its own plan, at `asking`
@@ -165,13 +165,22 @@ these strings, written from it. Its one state runners don't see is
   folder or login changed since the look asks again and shows that
   first.
 - **Freezing.** From S's first step (`asking`) until the move ends S starts
-  no new turn on the thread: messages (the app's, the phone's, agents',
-  schedules') go in its queue, which moves with it. A running turn goes on;
+  no new turn on the thread. Until it packs, messages (the app's, the
+  phone's, agents', schedules') go in its queue, which moves with it. From
+  `packing` on, S reads the thread for the bundle, so `threads.send`
+  refuses a message with `busy` ("…has been packed already…"; a phone's
+  command finishes failed with that note) rather than queue it where the
+  bundle has gone without it; `threads.respondReview` refuses the same
+  way, `threads.editMessage` refuses from the move's start (an edit
+  rewinds the thread, which mustn't happen as it's packed), and the
+  scheduler refuses a new schedule. Messages the runner makes itself (an email, a child
+  thread's report, a wake) still join the queue and stay with S's copy. Its sender sends it again once the move is over, to whichever
+  runner then has the thread. A running turn goes on;
   holding the queue is what lets it end, so `ready` can freeze. `ready`
   waits for that with no timeout (a long turn can take hours); Mike can
   Cancel. At `moveFrozen` the CLI is released, so background shells stop.
   `ThreadSummary.moving` says so (below).
-- **The bundle.** A tar, gzipped, of: `thread.json`, `events.ndjson`,
+- **The bundle.** A gzipped archive of its own format (not tar; `runner/src/move-pack.ts`): the magic `TBMOVE1\n`, a 4-byte big-endian header length, a JSON header `[{ path, size, mode? }]`, then the files' bytes in that order. Unpacking refuses anything but plain files at plain relative paths. It holds: `thread.json`, `events.ndjson`,
   `blobs/` and `media/` from the thread's folder; the Claude session's
   transcript and its `<sessionId>/` folder; the thread's schedules (from
   `schedules.list`); and `git.bundle` with `git.json`. Sealed to `key` as
@@ -185,7 +194,9 @@ these strings, written from it. Its one state runners don't see is
   move's 24 tickets bound that), and is named with the move
   (`storageOwners.moveId`): when the move ends, however it ends, every
   upload made for it goes, listed in `movePacked` or not, and S gets its
-  bytes back. The main Mac's own chunks are Convex uploads with no such
+  bytes back. `movePacked` from a runner key lists only uploads made for
+  that move (any other file of S's, a picture or a box's save, would go
+  with them). The main Mac's own chunks are Convex uploads with no such
   record, so when its `movePacked` (or a chunk) fails because the move
   ended meanwhile, its runner names them in `moves:moveDropChunks {
   moveId, chunks }` (owner only, once the move has ended), which deletes
@@ -416,7 +427,7 @@ the mirror back as state. The Mac app doesn't use it.
 - **Messages.** Each persisted `user.message` and `assistant.text` goes
   up as a `messages` row (`threadId, seq, role, text, origin?, at`), text
   cut at 8,000 characters with a note; never a delta, with one row per tool
-  call (`role: "tool"`, one line), and one per `system.note` with `login`, `folder`, `savedMessage`, or `boxLost`,
+  call (`role: "tool"`, one line), and one per `system.note` with `login`, `folder`, `savedMessage`, `boxLost` or `outside`,
   or that is a move to or from Hibernating or the archive (`isPlaceNote` in
   runner/src/place-notes.ts, the Mac's `is_place_note` list)
   (`role: "note"`, since backend API 78: a thread on another runner changed

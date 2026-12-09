@@ -53,7 +53,8 @@ export function makeRepo(patch = PATCH(`{ setup: "echo setting up in $PWD; touch
 // A thread/ worktree of `main` by hand, for the landing tests.
 export function makeBranch(main: string, id8 = 'abcd1234'): LandTarget {
   const wt = path.join(path.dirname(main), 'proj-threads', id8);
-  sh(main, `git worktree add -q -b thread/${id8} ${wt} main`);
+  // git directly, not through bash: an unquoted Windows path loses its backslashes there.
+  execFileSync('git', ['worktree', 'add', '-q', '-b', `thread/${id8}`, wt, 'main'], { cwd: main, stdio: 'ignore' });
   return { path: wt, branch: `thread/${id8}`, mainCheckout: main };
 }
 
@@ -74,7 +75,14 @@ export function capture() {
   return { out, err, opts: { out: (l: string) => out.push(l), err: (l: string) => err.push(l) } };
 }
 
-export async function until(check: () => boolean, what: string, ms = PATIENCE_MS): Promise<void> {
+// Three times the usual patience: these waits often span several whole
+// landings, each with its rebase and check. One took 42 s on the M5 and 83 s
+// on bruce (an 8 GB M1 mini) building a release, past a 60 s limit, which kept
+// it off main (7 Dec). The wait still ends the moment it holds, and stays well
+// inside the suite's 5-minute limit per test.
+export const LANDING_PATIENCE_MS = 3 * PATIENCE_MS;
+
+export async function until(check: () => boolean, what: string, ms = LANDING_PATIENCE_MS): Promise<void> {
   const end = Date.now() + ms;
   while (!check()) {
     if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
@@ -88,7 +96,7 @@ export function addBorrowScript(main: string): void {
   fs.copyFileSync(path.join(import.meta.dirname, '..', '..', '..', 'borrow-worktree.sh'), path.join(main, 'borrow-worktree.sh'));
   fs.mkdirSync(path.join(main, 'runner', 'src'), { recursive: true });
   fs.copyFileSync(path.join(import.meta.dirname, '..', '..', 'src', 'lived-in.ts'), path.join(main, 'runner', 'src', 'lived-in.ts'));
-  fs.copyFileSync(path.join(import.meta.dirname, '..', '..', 'src', 'platform.ts'), path.join(main, 'runner', 'src', 'platform.ts'));
+  for (const file of ['platform.ts', 'trusted-fs.ts', 'startup-env.ts']) fs.copyFileSync(path.join(import.meta.dirname, '..', '..', 'src', file), path.join(main, 'runner', 'src', file));
   write(main, { 'worktree-setup.sh': '#!/bin/sh\n' });
   sh(main, 'chmod +x borrow-worktree.sh worktree-setup.sh && git add -A && git commit -qm scripts');
 }
