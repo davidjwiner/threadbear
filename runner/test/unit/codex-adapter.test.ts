@@ -913,7 +913,9 @@ test('notifications with no thread id belong to the session; configWarning is a 
   // that used to let the older reading win).
   const readAnswer = h.conn.auto.get('account/rateLimits/read')!;
   h.conn.auto.delete('account/rateLimits/read');
+  const multiAgentDeprecation = '`[features].multi_agent` is deprecated. It still controls the V1 fallback.';
   h.conn.notify('configWarning', { summary: 'bad key in config.toml', details: 'line 3' });
+  h.conn.notify('configWarning', { summary: multiAgentDeprecation, details: null });
   await started(h);
   const read = await h.conn.request('account/rateLimits/read');
   h.conn.notify('warning', { threadId: null, message: 'something' });
@@ -1401,6 +1403,21 @@ test('/review with a folder move still to send is a turn, which carries the move
   const req = await turnStarts(h, 'u1');
   assert.equal(req.params.cwd, other);
   assert.equal(h.conn.sent('review/start').length, 0);
+  await h.session.end();
+});
+
+// Daybreak 249: reading the runner's MCP servers is also what unlinks the
+// skills of an agent plugin changed since it was trusted, so it comes before
+// the app-server (which reads ~/.codex/skills) starts.
+test("the runner's MCP servers are read before the app-server starts", async () => {
+  const f = await fake();
+  const before = f.all.length;
+  const startedWhenRead: number[] = [];
+  const h = await open({ deps: { mcpServers: () => (startedWhenRead.push(f.all.length - before), {}) } });
+  assert.equal(startedWhenRead[0], 0, 'no app-server had started when they were first read');
+  await started(h);
+  // And again for the thread's config, once it has (a plugin turned off meanwhile isn't passed).
+  assert.deepEqual(startedWhenRead.slice(1), [1]);
   await h.session.end();
 });
 

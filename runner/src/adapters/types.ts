@@ -135,6 +135,9 @@ export type AdapterOutput =
   // session (not the one that created it) when it says one: Antigravity
   // doesn't, and a start that never says it got going counts as failed.
   | { kind: 'cliVersion'; version?: string }
+  // The model a turn's prompt went to the agent on, as the agent had it
+  // then (an ACP agent's model option), for which quota a limit spends.
+  | { kind: 'promptModel'; model?: string }
   // The CLI started a turn of its own; `note` says why, when it's known.
   | { kind: 'cliTurn'; note?: string }
   // The Stop hook sent a turn back to call end_turn, as its message is the
@@ -223,6 +226,11 @@ export type ToolApprovalRequest = {
   // under a composer saying Full is the thing Ian hit (13 Nov). Never on
   // a card every mode shows (delete_thread, a raise, a plan).
   fullAllows?: boolean;
+  // Asked because outside content holds the thread back (the Claude
+  // adapter's outsideAsks). Mike's Allow on it lets the same call's own
+  // card through when only the hold asked that too (runner/outside.ts,
+  // holdPass).
+  outsideHold?: true;
   // Never Auto's card reviewer: what Allow does isn't shown whole here (a
   // patch whose diff arrives separately, stdin whose bytes aren't sent) or
   // hands out access lasting past the one call (Codex's turn permissions).
@@ -386,6 +394,12 @@ export type UseResetOutcome = 'reset' | 'nothingToReset' | 'noCredit' | 'already
 export type UseResetResult = { outcome: UseResetOutcome; limits?: Extract<AdapterOutput, { kind: 'limits' }> };
 
 export const MODEL_LIST_TIMEOUT_MS = 25_000;
+// After a model list that couldn't be read, how long before it's tried
+// again (Runner.rescanAccounts).
+export const MODEL_LIST_RETRY_MS = 5 * 60_000;
+// How old a login's model list gets before it's read again: a lab adds a
+// model on its server (GPT-6.3 Astra) with no CLI update to set off a read.
+export const MODEL_LIST_REFRESH_MS = 60 * 60_000;
 
 export interface AgentAdapter {
   readonly provider: Provider;
@@ -393,6 +407,10 @@ export interface AgentAdapter {
   // What the account's CLI offers as models, without starting a turn.
   // Optional: a provider without a picker leaves it out.
   models?(account: Account, signal?: AbortSignal): Promise<ModelChoice[]>;
+  // Which install its turns and model list come from now (an ACP agent's
+  // binary, with the file's identity, as one can update in place): when it
+  // changes, the runner reads the list again.
+  binaryKey?(): string | undefined;
   // Codex: spends one of the login's usage-limit resets (Mike's click on
   // the limit box, never by itself) and reads its limits after.
   useReset?(account: Account): Promise<UseResetResult>;

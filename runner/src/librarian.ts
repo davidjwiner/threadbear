@@ -34,17 +34,32 @@ import { instructionLikeMemory, isTier1VaultPath, isTier2TopicPath, isTier2Vault
 import { TASK_TITLE_MAX, type ProjectTask, type ProjectTaskStore } from './project-tasks-store.ts';
 import { heldMode } from './runner/outside.ts';
 import {
+  askCardText,
+  ASK_RECEIVERS_MAX,
+  ASK_SOURCE_WINDOW_MS,
+  ASK_SOURCES_MAX,
+  ASKS_GATE_SYSTEM,
+  ASKS_SETTLE_MS,
+  ASKS_SHORTLIST_SYSTEM,
+  buildAsksGatePrompt,
+  buildAsksShortlistPrompt,
   buildCrossThreadGatePrompt,
   buildCrossThreadShortlistPrompt,
   canRelayPair,
   CROSS_THREAD_GATE_SYSTEM,
   CROSS_THREAD_SHORTLIST_SYSTEM,
   isEligibleSiblingRecord,
+  parseAskProposals,
+  parseAskVerdict,
   parseGateVerdict,
   parseRelayProposals,
   pruneRelayedRecords,
   rankSiblingThreads,
+  refersToThread,
   relayPairKey,
+  type AskReceiver,
+  type OpenAskCard,
+  type OwnerSaid,
   type RelayAction,
   type RelayDeliveryOutcome,
   type RelayRecord,
@@ -111,6 +126,12 @@ export type LibrarianHost = {
   threadStatus?(threadId: string): SiblingStatus | undefined;
   mayShareThreads?(senderId: string, receiverId: string): PermissionMode | undefined;
   deliverCrossThreadRelay?(req: { senderId: string; receiverId: string; action: RelayAction; summary: string; why: string }): RelayDeliveryOutcome;
+  // Asks settled elsewhere (cross-thread.ts): an idle inbox thread's open
+  // asks, Mike's latest message in a thread with what came before and
+  // since, and ticking asks off as handled in another thread.
+  openAsksFor?(threadId: string): OpenAskCard | undefined;
+  ownerSaid?(threadId: string, opts?: { chars?: number; seqs?: number[] }): OwnerSaid | undefined;
+  settleAsksElsewhere?(req: { senderId: string; saidSeq: number; receiverId: string; asksSeq: number; items: { index: number; summary: string }[] }): 'settled' | 'skipped';
 };
 
 // How long after a turn ends before a look, so a quick follow-up turn
@@ -144,7 +165,7 @@ const QUESTIONS_ADDED = 2;
 export type LibrarianTasks = Pick<ProjectTaskStore, 'on' | 'list' | 'create' | 'update'>;
 
 // A question's title cut to fit, at a word.
-export function shortTitle(text: string): string {
+function shortTitle(text: string): string {
   const t = text.replace(/\s+/g, ' ').trim();
   if (t.length <= TASK_TITLE_MAX) return t;
   const cut = t.slice(0, TASK_TITLE_MAX - 1);
@@ -162,9 +183,12 @@ const ICON_TRIES = 5;
 // A project's notes past NOTES_LONG get rewritten shorter, this long after
 // the project last changed, so a thread part-way through adding to them
 // has finished first.
-export const NOTES_SOON_MS = 60_000;
+const NOTES_SOON_MS = 60_000;
 // Old notes kept on disk per project, the newest first.
 const NOTES_KEPT = 5;
+// Notes past NOTES_LONG that come back shorter than this have lost most of
+// what they held, or aren't notes at all.
+const NOTES_LEAST = 1_000;
 // Threads with no search words yet (keywords.ts: from before they existed,
 // or never looked at) get them in batches of KEYWORD_BATCH, one model call
 // each, one batch every KEYWORD_SWEEP_MS, newest first. Mike's 714 threads
@@ -174,8 +198,8 @@ export const KEYWORD_BATCH = 15;
 // Background Memory Vault Dreamer (memoryVault experiment): extracts durable
 // lessons and prunes obsolete topics from recently active threads, one batch
 // every DREAM_SWEEP_MS, on the same small model and pool as Librarian looks.
-export const DREAM_SWEEP_MS = 30 * 60_000;
-export const DREAM_BATCH = 6;
+const DREAM_SWEEP_MS = 30 * 60_000;
+const DREAM_BATCH = 6;
 const DREAM_DAYS = 7;
 const DREAM_SEEN_CAP = 500;
 const DREAM_MAX_WRITES = 6;
@@ -324,6 +348,24 @@ export class Librarian {
   private vault?: LibrarianVault;
   private crossThread?: { on(): boolean };
   private relayed: Record<string, RelayRecord> = {};
+  // Asks-settled-elsewhere checks waiting their few seconds (cross-thread.ts),
+  // by thread and which side of the check it is: `source`, Mike wrote in it;
+  // `receiver`, its turn ended and may have left a card. Not kept across a
+  // restart: a lost one leaves an ask as it would have been without the check.
+  // `seqs`: his messages a source check covers, when several came within
+  // its few seconds, so the first isn't lost to the last.
+  private askChecks = new Map<string, { threadId: string; as: 'source' | 'receiver'; at: number; seqs: number[] }>();
+  // What has been judged already ("<source> <his latest message> <receiver>
+  // <card>"), with the first of his messages that was read: the two kinds
+  // of check don't ask again about the same message and card unless they
+  // read more of what he said, so a refusal gets no second roll, least of
+  // all one on less.
+  private askJudged = new Map<string, number>();
+  private askTimer?: TimerHandle;
+  private askRun?: Promise<void>;
+  // Cards already told that part of an ask is under way in a thread
+  // ("<source> <receiver> <card seq>"), so each hears it once.
+  private askNoted = new Set<string>();
   private dream: DreamState = {};
   private dreamTimer?: TimerHandle;
   private dreamRun?: Promise<void>;
@@ -374,6 +416,8 @@ export class Librarian {
         }
         this.edited.delete(id);
         this.workedIn.delete(id);
+        this.askChecks.delete(`source ${id}`);
+        this.askChecks.delete(`receiver ${id}`);
         if (this.queue.delete(id)) this.changed();
       }),
     );
@@ -394,6 +438,7 @@ export class Librarian {
     this.keywordTimer?.cancel();
     this.dreamTimer?.cancel();
     this.wakeRetryTimer?.cancel();
+    this.askTimer?.cancel();
     for (const u of this.unsubs) u();
   }
 
@@ -488,6 +533,14 @@ export class Librarian {
       this.changed();
       return;
     }
+    if (a.kind === 'owner-message') {
+      this.asksSoon(rec.id, 'source', rec.lastMikeSeq);
+      return;
+    }
+    if (a.kind === 'card') {
+      this.asksSoon(rec.id, 'receiver');
+      return;
+    }
     if (a.kind === 'turn.start') {
       if (this.looks[rec.id] || this.queue.has(rec.id) || this.current?.threadId === rec.id) return;
       this.enqueue(rec.id, 'first-message', 'Its first message came in', now + FIRST_MESSAGE_MS);
@@ -495,6 +548,8 @@ export class Librarian {
       return;
     }
     if (a.outcome !== 'completed') return;
+    // A card it ended with may ask what Mike settled elsewhere meanwhile.
+    this.asksSoon(rec.id, 'receiver');
     const repos = this.edited.get(rec.id) ?? new Set<string>();
     for (const file of a.edited) repos.add(this.repoOf(file));
     if (repos.size) this.edited.set(rec.id, repos);
@@ -718,6 +773,309 @@ export class Librarian {
     await this.lookCrossThread(job, rec);
   }
 
+  // ------------------------------------------- asks settled elsewhere
+  //
+  // cross-thread.ts, crossThreadSharing experiment. Mike picks a fix in one
+  // thread and starts a job in another, and a third thread's card, made
+  // before either, still asks him whether to start both (9 Dec 2026). A
+  // look only follows a turn's end, so a pick that starts an hour's work
+  // reached nothing until the hour was up. These checks follow his own
+  // message instead, and a turn that ends with a card.
+
+  private asksOn(): boolean {
+    return Boolean(this.crossThread?.on() && this.models && this.host.openAsksFor && this.host.ownerSaid && this.host.settleAsksElsewhere && !this.stopped && !this.paused);
+  }
+
+  private asksSoon(threadId: string, as: 'source' | 'receiver', seq?: number): void {
+    if (!this.asksOn()) return;
+    const key = `${as} ${threadId}`;
+    const seqs = [...(this.askChecks.get(key)?.seqs ?? []), ...(seq ? [seq] : [])].slice(-3);
+    this.askChecks.set(key, { threadId, as, at: this.clock.now() + ASKS_SETTLE_MS, seqs });
+    this.armAskTimer();
+  }
+
+  private armAskTimer(): void {
+    if (this.stopped || this.askRun) return;
+    this.askTimer?.cancel();
+    this.askTimer = undefined;
+    if (!this.askChecks.size) return;
+    const at = Math.min(...[...this.askChecks.values()].map((c) => c.at));
+    this.askTimer = this.clock.setTimeout(
+      () => {
+        this.askTimer = undefined;
+        this.askRun = this.runAskChecks()
+          .catch((e: unknown) => this.log.error('librarian asks check failed', { error: String(e) }))
+          .finally(() => {
+            this.askRun = undefined;
+            this.armAskTimer();
+          });
+      },
+      Math.max(0, at - this.clock.now()),
+    );
+  }
+
+  // Runs the checks that are due, one at a time.
+  private async runAskChecks(): Promise<void> {
+    for (;;) {
+      if (!this.asksOn()) {
+        this.askChecks.clear();
+        return;
+      }
+      const now = this.clock.now();
+      const due = [...this.askChecks].find(([, c]) => c.at <= now);
+      if (!due) return;
+      this.askChecks.delete(due[0]);
+      if (due[1].as === 'source') await this.asksSettledBy(due[1].threadId, due[1].seqs);
+      else await this.asksSettledBefore(due[1].threadId);
+    }
+  }
+
+  private askStatus(t: ThreadRecord): SiblingStatus {
+    const nowMs = this.clock.now();
+    return this.host.threadStatus?.(t.id) ?? (t.archivedAt ? 'archived' : t.snoozedUntil && Date.parse(t.snoozedUntil) > nowMs ? 'snoozed' : 'inbox');
+  }
+
+  private askCandidate(t: ThreadRecord, extra = ''): SiblingCandidate {
+    return {
+      id: t.id,
+      shortId: t.id.slice(0, 8),
+      title: t.title,
+      cwd: t.cwd,
+      projects: (t.projects ?? []).map((p) => p.id),
+      keywords: t.keywords ?? '',
+      brief: t.brief?.text ?? '',
+      preview: `${t.preview ?? ''} ${extra}`.trim(),
+      status: this.askStatus(t),
+      lastActivityMs: Date.parse(t.lastActivityAt) || this.clock.now(),
+      startedBy: t.startedBy?.threadId,
+    };
+  }
+
+  // A thread that may give or get such a check: as any sibling, and not one
+  // an email holds back (as a look leaves it).
+  private askEligible(t: ThreadRecord | undefined): t is ThreadRecord {
+    return Boolean(t && !t.outside && isEligibleSiblingRecord(t, (cwd) => Boolean(this.models?.isPrivateFolder?.(cwd))));
+  }
+
+  // An idle inbox thread with asks still open, as the check reads it.
+  private askReceiver(t: ThreadRecord): AskReceiver | undefined {
+    const card = this.askEligible(t) ? this.host.openAsksFor?.(t.id) : undefined;
+    if (!card) return undefined;
+    const lastReply = [...this.host.threadGist(t.id, { recent: 3, chars: 6000 }).recent].reverse().find((m) => m.who === 'assistant')?.text ?? '';
+    return { candidate: this.askCandidate(t, askCardText(card)), card, lastReply };
+  }
+
+  // The threads whose words match `of`'s as siblings' do (rankSiblingThreads),
+  // every one that clears its floor rather than the few a relay is shown.
+  // Weighed against all eligible threads, so a word most of them share
+  // (the app's name) counts for little. `as`: candidates to use in place of
+  // a thread's own (a waiting thread's, with its card's words).
+  private askAlike(of: SiblingCandidate, extra: string, as: readonly SiblingCandidate[] = []): Set<string> {
+    const swapped = new Map(as.map((c) => [c.id, c]));
+    const all = this.host.threadRecords().filter((t) => t.id !== of.id && this.askEligible(t)).map((t) => swapped.get(t.id) ?? this.askCandidate(t));
+    return new Set(rankSiblingThreads(of, all, this.clock.now(), { sourceExtraText: extra, liveMax: all.length, pastMax: all.length, limit: all.length * 2 }).map((r) => r.candidate.id));
+  }
+
+  // Whether the waiting thread's card or last message names the other (a
+  // thread: link, its short id). A thread and one it started have their own
+  // report-back, as for relays.
+  private askNames(receiver: AskReceiver, other: ThreadRecord): boolean {
+    return refersToThread(`${askCardText(receiver.card)} ${receiver.lastReply}`, other.id);
+  }
+
+  private askKin(a: ThreadRecord, b: ThreadRecord): boolean {
+    return a.startedBy?.threadId === b.id || b.startedBy?.threadId === a.id;
+  }
+
+  // Mike wrote in a thread: the asks that settles on other threads' cards.
+  // Checked against the waiting threads that name it or read alike.
+  private async asksSettledBy(sourceId: string, seqs: number[]): Promise<void> {
+    const source = this.host.threadRecords().find((t) => t.id === sourceId);
+    if (!this.askEligible(source)) return;
+    const said = this.host.ownerSaid?.(source.id, { seqs });
+    if (!said) return;
+    const waiting: AskReceiver[] = [];
+    for (const t of this.host.threadRecords()) {
+      if (t.id === source.id || this.askKin(source, t) || !this.host.mayShareThreads?.(source.id, t.id)) continue;
+      const receiver = this.askReceiver(t);
+      if (receiver) waiting.push(receiver);
+    }
+    if (!waiting.length) return;
+    const alike = this.askAlike(this.askCandidate(source), `${said.before ?? ''} ${said.said}`, waiting.map((r) => r.candidate));
+    const named = new Set(waiting.filter((r) => this.askNames(r, source)).map((r) => r.candidate.id));
+    // Ones that name it first, then the most recently active.
+    const receivers = waiting
+      .filter((r) => named.has(r.candidate.id) || alike.has(r.candidate.id))
+      .sort((a, b) => Number(named.has(b.candidate.id)) - Number(named.has(a.candidate.id)) || b.candidate.lastActivityMs - a.candidate.lastActivityMs)
+      .slice(0, ASK_RECEIVERS_MAX);
+    if (receivers.length) await this.judgeAsks(source.id, said, receivers);
+  }
+
+  // A turn ended, maybe with a card: the asks on it Mike had already
+  // settled in another thread while it was being written. Checked against
+  // the threads he wrote in during the last day that it names or that read
+  // alike, going by when he wrote, not by when the thread last did anything.
+  private async asksSettledBefore(receiverId: string): Promise<void> {
+    const rec = this.host.threadRecords().find((t) => t.id === receiverId);
+    const receiver = rec && this.askReceiver(rec);
+    if (!rec || !receiver) return;
+    const since = this.clock.now() - ASK_SOURCE_WINDOW_MS;
+    const wrote: { source: ThreadRecord; said: OwnerSaid }[] = [];
+    for (const t of this.host.threadRecords()) {
+      if (t.id === rec.id || !t.lastMikeSeq || Date.parse(t.lastActivityAt) < since || !this.askEligible(t) || this.askKin(rec, t) || !this.host.mayShareThreads?.(t.id, rec.id)) continue;
+      const said = this.host.ownerSaid?.(t.id);
+      if (said && Date.parse(said.at) >= since) wrote.push({ source: t, said });
+    }
+    if (!wrote.length) return;
+    // Each with what he said there, which its title and preview may not yet.
+    const alike = this.askAlike(receiver.candidate, receiver.lastReply, wrote.map((w) => this.askCandidate(w.source, w.said.said)));
+    const named = new Set(wrote.filter((w) => this.askNames(receiver, w.source)).map((w) => w.source.id));
+    const sources = wrote
+      .filter((w) => named.has(w.source.id) || alike.has(w.source.id))
+      .sort((a, b) => Number(named.has(b.source.id)) - Number(named.has(a.source.id)) || Date.parse(b.said.at) - Date.parse(a.said.at))
+      .slice(0, ASK_SOURCES_MAX);
+    for (const { source } of sources) {
+      if (!this.asksOn()) return;
+      // Both as they are now: an earlier source may have ticked some of the
+      // card, and this one may have been written in, or held back, since.
+      const now = this.askReceiver(rec);
+      if (!now || now.card.seq !== receiver.card.seq) return;
+      const said = this.host.ownerSaid?.(source.id);
+      if (said && Date.parse(said.at) >= since) await this.judgeAsks(source.id, said, [now]);
+    }
+  }
+
+  // The small model picks the asks Mike's message looks to settle, the strong
+  // one agrees or not for each, and what it agrees to is ticked off. Nothing
+  // of a thread goes to a model unless it may still be shared as the call is
+  // made: a wait on an earlier call is long enough for an email to arrive.
+  private async judgeAsks(sourceId: string, said: OwnerSaid, shown: AskReceiver[]): Promise<void> {
+    if (!this.models) return;
+    // A check that read only his latest doesn't stand in for one that reads
+    // the two before it as well; one that read as much or more does.
+    const key = (r: AskReceiver) => `${sourceId} ${said.seq} ${r.candidate.id} ${r.card.seq}`;
+    const source = this.askSource(sourceId, said);
+    const receivers = source ? shown.filter((r) => !((this.askJudged.get(key(r)) ?? Infinity) <= said.from) && this.askOpen(source, r)) : [];
+    if (!source || !receivers.length) return;
+    if (this.askJudged.size > 2000) this.askJudged.clear();
+    const was = new Map(receivers.map((r) => [r.candidate.id, this.askJudged.get(key(r))]));
+    for (const r of receivers) this.askJudged.set(key(r), said.from);
+    // Judged only once every call for it has answered: a model that failed,
+    // threw, or was cut short by a pause leaves it for a later check.
+    const unanswered = new Set(receivers.map((r) => r.candidate.id));
+    try {
+      const gaveUp = await this.judgeShown(source, said, receivers);
+      for (const r of receivers) if (!gaveUp.has(r.candidate.id)) unanswered.delete(r.candidate.id);
+    } finally {
+      for (const r of receivers) {
+        if (!unanswered.has(r.candidate.id)) continue;
+        const before = was.get(r.candidate.id);
+        if (before === undefined) this.askJudged.delete(key(r));
+        else this.askJudged.set(key(r), before);
+      }
+    }
+  }
+
+  // judgeAsks' calls. Returns the receivers a call failed for; throws or
+  // returns them all when it was cut short.
+  private async judgeShown(source: ThreadRecord, said: OwnerSaid, receivers: AskReceiver[]): Promise<Set<string>> {
+    const sourceId = source.id;
+    const all = new Set(receivers.map((r) => r.candidate.id));
+    const gaveUp = new Set<string>();
+    if (!this.models) return all;
+    const sourceCand = this.askCandidate(source);
+    const shortRes = await this.models.generate({ feature: 'cross-thread', cwd: source.cwd, system: ASKS_SHORTLIST_SYSTEM, prompt: buildAsksShortlistPrompt(sourceCand, said, receivers), maxTokens: 500 });
+    if (!this.asksOn() || !shortRes.ok) return all;
+    this.rollDay();
+    this.used(shortRes);
+    const agreed = new Map<string, { receiver: AskReceiver; items: { index: number; summary: string; why: string }[] }>();
+    const proposals = parseAskProposals(shortRes.value, receivers);
+    // Said even when nothing came of it, so the log shows the check ran.
+    this.log.info('librarian checked asks against what was said in another thread', { sourceId, shown: receivers.map((r) => r.candidate.id), proposed: proposals.length });
+    for (const proposal of proposals) {
+      if (!this.asksOn()) return all;
+      const receiver = receivers.find((r) => r.candidate.id === proposal.receiverId)!;
+      const ask = receiver.card.asks.find((a) => a.index === proposal.index)!;
+      // Still the message and the card that were judged, and still shareable.
+      if (!this.askStill(sourceId, said, receiver, ask.index)) continue;
+      const gateRes = await this.models.generate({ feature: 'cross-thread', cwd: source.cwd, system: ASKS_GATE_SYSTEM, prompt: buildAsksGatePrompt(sourceCand, said, receiver, ask), maxTokens: 300, strong: true });
+      if (!this.asksOn()) return all;
+      if (!gateRes.ok) {
+        gaveUp.add(receiver.candidate.id);
+        continue;
+      }
+      this.rollDay();
+      this.used(gateRes);
+      const verdict = parseAskVerdict(gateRes.value);
+      // Part of it is under way there: the ask stays, and the waiting thread
+      // gets a quiet note so its agent doesn't do that part twice. Once for
+      // each card and thread.
+      if (verdict?.partly && verdict.summary) {
+        const noted = `${sourceId} ${receiver.candidate.id} ${receiver.card.seq}`;
+        if (this.askNoted.has(noted) || !this.askStill(sourceId, said, receiver, ask.index)) continue;
+        const outcome = this.host.deliverCrossThreadRelay?.({ senderId: sourceId, receiverId: receiver.candidate.id, action: 'passive_note', summary: verdict.summary, why: verdict.why });
+        if (outcome && outcome !== 'skipped') {
+          this.askNoted.add(noted);
+          this.log.info('librarian noted an ask partly settled elsewhere', { sourceId, receiverId: receiver.candidate.id, ask: ask.index, why: verdict.why });
+        }
+        continue;
+      }
+      // The strong model's own summary or nothing, as for a relay.
+      if (!verdict?.settled || !verdict.summary) {
+        this.log.info('librarian asks gate refused', { sourceId, receiverId: receiver.candidate.id, ask: ask.index, why: verdict?.why ?? proposal.why });
+        continue;
+      }
+      const group = agreed.get(receiver.candidate.id) ?? { receiver, items: [] };
+      group.items.push({ index: ask.index, summary: verdict.summary, why: verdict.why });
+      agreed.set(receiver.candidate.id, group);
+    }
+    for (const { receiver, items: all } of agreed.values()) {
+      // Each as it stands now, not as it stood when its verdict came: he
+      // may have written in the source again while a later ask was judged
+      // ("stop, don't start that"), and then none of it is ticked.
+      const items = all.filter((x) => this.askStill(sourceId, said, receiver, x.index));
+      if (!items.length) continue;
+      const outcome = this.host.settleAsksElsewhere!({ senderId: sourceId, saidSeq: said.seq, receiverId: receiver.candidate.id, asksSeq: receiver.card.seq, items: items.map(({ index, summary }) => ({ index, summary })) });
+      if (outcome !== 'settled') continue;
+      this.entry({
+        threadId: receiver.candidate.id,
+        threadTitle: receiver.candidate.title,
+        reason: 'catch-up',
+        outcome: 'updated',
+        text: `Ticked off ${items.length === 1 ? 'a question' : `${items.length} questions`} in "${receiver.candidate.title}", already handled in "${source.title}": ${items[0].why || items[0].summary.slice(0, 120)}`,
+      });
+      this.changed(false);
+      this.log.info('librarian ticked asks settled elsewhere', { sourceId, receiverId: receiver.candidate.id, asks: items.map((x) => x.index), why: items.map((x) => x.why) });
+    }
+    return gaveUp;
+  }
+
+  // The source as it is now, if what was read of it still holds: it may
+  // still be shared, his latest message is the one read, and it hasn't been
+  // edited away (ownerSaid reads nothing of one that has).
+  private askSource(sourceId: string, said: OwnerSaid): ThreadRecord | undefined {
+    const live = this.host.threadRecords().find((t) => t.id === sourceId);
+    if (!this.askEligible(live) || live.lastMikeSeq !== said.seq) return undefined;
+    return this.host.ownerSaid?.(sourceId)?.seq === said.seq ? live : undefined;
+  }
+
+  // Whether a waiting thread's card is still the one read, and the two may
+  // still share.
+  private askOpen(source: ThreadRecord, receiver: AskReceiver, index?: number): boolean {
+    const live = this.host.threadRecords().find((t) => t.id === receiver.candidate.id);
+    if (!this.askEligible(live) || !this.host.mayShareThreads?.(source.id, live.id)) return false;
+    const card = this.host.openAsksFor?.(live.id);
+    return Boolean(card && card.seq === receiver.card.seq && (index === undefined || card.asks.some((a) => a.index === index)));
+  }
+
+  // Whether a judgement still stands: Mike hasn't written again in the
+  // source (a newer check has that message), and the ask is still open on
+  // the same card.
+  private askStill(sourceId: string, said: OwnerSaid, receiver: AskReceiver, index: number): boolean {
+    const source = this.askSource(sourceId, said);
+    return Boolean(source && this.askOpen(source, receiver, index));
+  }
+
   // Cross-thread sharing pass (cross-thread.ts, crossThreadSharing experiment):
   // Haiku shortlist over status-stratified siblings -> Opus strict second opinion
   // -> status-gated delivery (steer running, settle idle duplicate, or queue a
@@ -801,6 +1159,7 @@ export class Librarian {
         this.host.threadGist(receiverRec.id, { recent: 4, chars: 700 }),
         proposal,
         (p) => this.tilde(p),
+        this.relayed[relayPairKey(senderRec.id, receiverRec.id)],
       );
       const gateRes = await this.models.generate({
         feature: 'cross-thread',
@@ -851,6 +1210,7 @@ export class Librarian {
         at,
         srcSeq: senderSeqBefore,
         tgtSeq: receiverAfter.lastSeq,
+        summary: summary.slice(0, 400),
       };
       this.relayed = pruneRelayedRecords(this.relayed, this.clock.now());
       const verb = outcome === 'steered' ? 'Steered' : outcome === 'settled' ? 'Notified' : 'Left a note for';
@@ -1622,10 +1982,12 @@ export class Librarian {
 
   // One project: the best picture in its folders, copied again when it's
   // a different file or the file has changed; with none, a symbol from the
-  // small model. Never one Mike or an agent chose.
+  // small model. Never another in place of one Mike or an agent chose, but
+  // their picture is copied again when its file changes.
   private async keepIcon(projectId: string): Promise<void> {
     const rec = this.projects.record(projectId);
-    if (!rec || (rec.icon && rec.icon.by !== 'librarian')) return;
+    if (!rec) return;
+    if (rec.icon && rec.icon.by !== 'librarian') return this.followChosenIcon(rec);
     // The best picture that can be copied here, trying the next when one
     // can't (no converter for it, or it can't be made small).
     const found = rec.folders.length ? (await findIcons(rec.folders, [rec.title])).slice(0, ICON_TRIES) : [];
@@ -1666,6 +2028,25 @@ export class Librarian {
       // Its picture's folder went and there's no symbol yet: the app's letter.
       this.projects.chooseIcon(rec.id, {}, 'librarian').catch(() => {});
     }
+  }
+
+  // A chosen picture whose file has changed since: copied again, so a
+  // repo's new icon shows without being chosen again. One whose file has
+  // gone keeps its last copy.
+  private async followChosenIcon(rec: ProjectRecord): Promise<void> {
+    const from = rec.icon?.from;
+    if (!rec.icon?.image || !from) return;
+    const hash = await fileHash(from);
+    if (!hash || (hash === rec.icon.hash && (await storedIconOk(rec.icon.image)))) return;
+    let image: ImageRef;
+    try {
+      image = await storeIcon(from, this.projects.iconDir, rec.id, hash);
+    } catch (e) {
+      this.log.warn('librarian could not copy a chosen icon again', { projectId: rec.id, from, error: String(e) });
+      return;
+    }
+    if (this.stopped) return;
+    if (this.projects.refreshChosenIcon(rec.id, from, { image, hash })) this.log.info('librarian followed a chosen icon', { projectId: rec.id, from });
   }
 
   // A symbol for a project with no picture, from SYMBOLS. Not while paused,
@@ -2032,9 +2413,10 @@ export class Librarian {
     // them, and the change that came with it brings it back here.
     if (this.projects.record(rec.id)?.notes !== before) return;
     const after = tidiedNotes(res.value);
-    if (after.length < 200 || after.length > Math.min(NOTES_LONG, before.length * 0.8)) {
+    const why = notTheNotes(before, after);
+    if (why) {
       this.notesTried.set(rec.id, before);
-      this.log.info('librarian could not shorten notes', { projectId: rec.id, before: before.length, after: after.length });
+      this.log.info('librarian could not shorten notes', { projectId: rec.id, before: before.length, after: after.length, why });
       return;
     }
     const kept = this.keepOldNotes(rec.id, before);
@@ -2252,7 +2634,7 @@ export function mainCheckout(dir: string): string {
 
 // The folder a .git file's first line names, resolved against the folder
 // it's in, or undefined when that line isn't `gitdir: <path>`.
-export function gitdirOf(text: string, dir: string): string | undefined {
+function gitdirOf(text: string, dir: string): string | undefined {
   const nl = text.indexOf('\n');
   const line = nl < 0 ? text : text.slice(0, nl);
   if (!line.startsWith('gitdir:')) return undefined;
@@ -2401,11 +2783,33 @@ Merge notes on the same subject. Keep names, paths, ids and numbers exactly as w
 Use three sections, "## Decisions", "## Facts and gotchas" and "## Open", with one short bullet per item. Stay under 6,000 characters. Reply with the notes only.`;
 
 // The model's notes without a code fence it may have put round them.
-export function tidiedNotes(text: string): string {
+function tidiedNotes(text: string): string {
   return text
     .trim()
     .replace(/^```(?:markdown|md)?\n([\s\S]*?)\n```$/, '$1')
     .trim();
+}
+
+const NOTES_SECTIONS = ['decisions', 'facts and gotchas', 'open'];
+
+// Why a tidy's answer can't replace the notes, or nothing when it can. It
+// has to be what NOTES_SYSTEM asks for and nothing else: the three
+// sections, starting with one, a list under them, shorter than the notes
+// but not next to nothing. On 11 Dec 2026 the answer was an apology ("I
+// can't reproduce that response, so I'm not sending a rewritten version of
+// the notes..."), and the only check then was its length: its 493
+// characters replaced a project's 12,397 characters of notes. Anything
+// that isn't plainly the notes leaves them as they are.
+function notTheNotes(before: string, after: string): string | undefined {
+  if (after.length < NOTES_LEAST) return 'too short';
+  if (after.length > Math.min(NOTES_LONG, before.length * 0.8)) return 'no shorter';
+  const lines = after.split('\n').map((l) => l.trim()).filter(Boolean);
+  const section = (l: string) => (/^##\s/.test(l) ? l.slice(2).trim().toLowerCase() : undefined);
+  const found = new Set(lines.map(section));
+  if (!NOTES_SECTIONS.includes(section(lines[0]) ?? '') || !NOTES_SECTIONS.every((s) => found.has(s))) return 'not its three sections';
+  const under = lines.filter((l) => section(l) === undefined);
+  if (under.filter((l) => /^[-*+]\s/.test(l)).length <= under.length / 2) return 'not a list';
+  return undefined;
 }
 
 function attached(images?: number): string {

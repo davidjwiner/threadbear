@@ -427,7 +427,7 @@ the mirror back as state. The Mac app doesn't use it.
 - **Messages.** Each persisted `user.message` and `assistant.text` goes
   up as a `messages` row (`threadId, seq, role, text, origin?, at`), text
   cut at 8,000 characters with a note; never a delta, with one row per tool
-  call (`role: "tool"`, one line), and one per `system.note` with `login`, `folder`, `savedMessage`, `boxLost` or `outside`,
+  call (`role: "tool"`, one line), and one per `system.note` with `login`, `folder`, `savedMessage`, `boxLost`, `outside` or `elsewhere`,
   or that is a move to or from Hibernating or the archive (`isPlaceNote` in
   runner/src/place-notes.ts, the Mac's `is_place_note` list)
   (`role: "note"`, since backend API 78: a thread on another runner changed
@@ -500,7 +500,7 @@ the mirror back as state. The Mac app doesn't use it.
   and permission mode; `Account` as `id, provider, title, note?, email?,
   plan?, defaultModel?, usage?`, never `configDir`; from backend API 90
   also `loginEndsAt?`, `signedOut?` and `yearToken?` (`{ madeAt? }`), for
-  the Runners panel's logins; from backend API 104 also `resetHint?` and
+  Settings > Runners' logins; from backend API 104 also `resetHint?` and
   `usage.resets` (with its `readAt`), so another runner, the phone and the
   website see a Codex login's resets and the hint to use one; from backend API 20
   also `models?` (each `id, title, effortLevels?, defaultEffort?`) and

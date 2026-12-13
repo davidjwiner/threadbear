@@ -79,9 +79,6 @@ pub(crate) struct PanePreview {
     pub memory: FolderMemory,
     /// A text file with its own text up, raw (the Markdown menu's Markdown).
     pub editing: bool,
-    /// A live page opened big from its card (live_pages.rs, Full size): the
-    /// running page shows here in place of the file's own preview.
-    pub live: bool,
     /// The lines a reply's link named (`a.ts:12-18`), first and last,
     /// counted from 1: tinted and scrolled to once its text is up.
     pub lines: Option<(usize, usize)>,
@@ -97,7 +94,6 @@ impl PanePreview {
             back: vec![],
             memory: Default::default(),
             editing: false,
-            live: false,
             lines: None,
         }
     }
@@ -412,6 +408,9 @@ pub(crate) enum MenuAction {
     OpenThreadInPanel {
         id: String,
     },
+    OpenThreadInTab {
+        id: String,
+    },
     // A PR tab's Merge and Review menus (pr_view.rs).
     PrMerge {
         url: String,
@@ -424,6 +423,18 @@ pub(crate) enum MenuAction {
         url: String,
         action: String,
     },
+    // A PR tab's Auto-fix menu: the wand for this PR, and the default for
+    // PRs a thread opens (the runner's `prAutoFix`).
+    PrAutoFix {
+        url: String,
+        thread_id: String,
+        on: bool,
+    },
+    PrAutoFixDefault {
+        on: bool,
+    },
+    // Settings > Code review, where the repos it starts in are named.
+    PrAutoFixRepos,
 }
 
 /// The app's window of files read so far and folders looked at lives in
@@ -445,6 +456,8 @@ pub(crate) struct SidePane {
     /// The chosen section per thread (`panelChoice`).
     pub(crate) chosen: HashMap<String, String>,
     pub(crate) previews: HashMap<String, PanePreview>,
+    /// Each place's Forward steps and grey trail (folders.rs, `Nav`).
+    pub(crate) navs: HashMap<String, crate::folders::Nav>,
     /// Each open gets a new number, even after closing the previous file.
     pub(crate) preview_opened: u64,
     /// Each thread's section and open file/folder panels as last left, saved
@@ -509,6 +522,7 @@ impl SidePane {
             collapsed: crate::highlights_store::load_collapsed(),
             chosen: HashMap::new(),
             previews: HashMap::new(),
+            navs: HashMap::new(),
             preview_opened: 0,
             places: crate::pane_store::load(),
             restored: HashSet::new(),
@@ -1099,6 +1113,18 @@ impl SidePane {
         let Some(current) = self.previews.get(thread_id).cloned() else {
             return;
         };
+        // A folder's step goes to Forward, and its trail follows: Back
+        // with no steps left is the section's own folder.
+        if matches!(current.target, Target::Folder(_)) {
+            let to = match current.back.last() {
+                Some(step) => crate::folders::path_of(step).map(str::to_owned),
+                None => self.thread(cx).map(|t| t.cwd),
+            };
+            if let Some(to) = to {
+                let key = crate::folders::nav_key(&current.from, thread_id);
+                self.note_move(&key, &current, &to, crate::folders::Move::Back);
+            }
+        }
         match current.back.split_last() {
             None => {
                 self.previews.remove(thread_id);
@@ -1264,9 +1290,40 @@ impl SidePane {
             MenuAction::PrReview { url, action } => {
                 self.pr_menu_action(&url, &action, None, window, cx)
             }
+            // Off picked while it's off asks nothing. On picked while it's on
+            // still does: one the runner turned on by itself becomes one you
+            // turned on, kept whatever the default is changed to.
+            MenuAction::PrAutoFix { url, thread_id, on } => {
+                let changes = self
+                    .pr_tab_watch(&url, self.thread(cx))
+                    .is_some_and(|(_, now, pending)| !pending && (on || now));
+                if changes {
+                    self.press_pr_watch(thread_id, url, on, cx);
+                }
+            }
+            MenuAction::PrAutoFixRepos => {
+                if let Some(app) = self.app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.open_settings(Some(crate::settings_window::Tab::CodeReview), cx)
+                    });
+                }
+            }
+            MenuAction::PrAutoFixDefault { on } => {
+                if let Some(app) = self.app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.update_runner_settings(serde_json::json!({ "prAutoFix": on }), cx)
+                    });
+                }
+                cx.notify();
+            }
             MenuAction::OpenThreadInPanel { id } => {
                 if let Some(app) = self.app.upgrade() {
                     app.update(cx, |app, cx| app.open_thread_in_panel(id, cx));
+                }
+            }
+            MenuAction::OpenThreadInTab { id } => {
+                if let Some(app) = self.app.upgrade() {
+                    app.update(cx, |app, cx| app.open_thread_in_tab(id, cx));
                 }
             }
         }
@@ -2675,7 +2732,8 @@ impl SidePane {
                                 app.update(cx, |t, cx| t.open(id, window, cx));
                             }
                         })
-                        // Open, or Open in New Panel (`startedRow`'s menu).
+                        // Open, Open in New Panel or Open in New Tab
+                        // (`startedRow`'s menu).
                         .on_menu(move |this, pos, window, cx| {
                             let items = vec![
                                 MenuItem::action(
@@ -2689,6 +2747,13 @@ impl SidePane {
                                     "Open in New Panel",
                                     "rectangle.split.2x1",
                                     MenuAction::OpenThreadInPanel {
+                                        id: menu_id.clone(),
+                                    },
+                                ),
+                                MenuItem::action(
+                                    "Open in New Tab",
+                                    "plus.square.on.square",
+                                    MenuAction::OpenThreadInTab {
                                         id: menu_id.clone(),
                                     },
                                 ),
@@ -3009,7 +3074,7 @@ impl SidePane {
 
     // MARK: the section's top bar
 
-    fn section_title(&self, thread: &ThreadSummary, section: &str) -> String {
+    pub(crate) fn section_title(&self, thread: &ThreadSummary, section: &str) -> String {
         match section {
             HIGHLIGHTS => "Highlights".to_owned(),
             PATCHES => "Patches".to_owned(),
@@ -3048,19 +3113,22 @@ impl SidePane {
             .border_b_1()
             .border_color(p.hairline);
         if let Some(preview) = &preview {
-            let thread_id = thread.id.clone();
-            let back_to = preview.back.last().map_or_else(
-                || self.section_title(thread, &preview.from),
-                |b| b.title.clone(),
-            );
-            row = row.child(self.header_button(
-                "hl-back",
-                "chevron.left",
-                format!("Back to {back_to}"),
-                p,
-                cx,
-                move |this, cx| this.preview_back(&thread_id.clone(), cx),
-            ));
+            // A folder's Back is on its path bar.
+            if !matches!(preview.target, Target::Folder(_)) {
+                let thread_id = thread.id.clone();
+                let back_to = preview.back.last().map_or_else(
+                    || self.section_title(thread, &preview.from),
+                    |b| b.title.clone(),
+                );
+                row = row.child(self.header_button(
+                    "hl-back",
+                    "chevron.left",
+                    format!("Back to {back_to}"),
+                    p,
+                    cx,
+                    move |this, cx| this.preview_back(&thread_id.clone(), cx),
+                ));
+            }
             row = row.child(
                 div()
                     .flex_1()
@@ -3272,11 +3340,6 @@ impl SidePane {
         } else {
             None
         };
-        let viewer = if hosts {
-            self.viewer_overlay(window, cx)
-        } else {
-            None
-        };
         // The section's width as drawn, for the folder list's columns (the
         // column hides under a width, FolderPaneView's layout).
         let measure = {
@@ -3325,7 +3388,6 @@ impl SidePane {
                 )
             })
             .when_some(popover, |s, card| s.child(card))
-            .when_some(viewer, |s, v| s.child(v))
             .into_any_element()
     }
 }

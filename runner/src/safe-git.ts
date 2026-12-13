@@ -28,7 +28,7 @@ export function gitProgram(): string {
 // turn it off (and the untracked cache, which feeds from it) whatever the
 // folder says. Every git the runner runs in a thread's folder goes through
 // these (docs/protocol/trust.md, "Trusting a repo's patches").
-export const UNTRUSTED_GIT_CONFIG: readonly string[] = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false'];
+const UNTRUSTED_GIT_CONFIG: readonly string[] = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false'];
 
 // Keep Git's commit identities and its non-executable discovery ceiling.
 // Other GIT_ variables set when the runner was started from inside a git hook (or by hand) could point git
@@ -47,6 +47,26 @@ export function untrustedGitEnv(base: NodeJS.ProcessEnv = startupEnv()): NodeJS.
   if (process.platform === 'win32') env.NoDefaultCurrentDirectoryInExePath = '1';
   return env;
 }
+
+// An agent's shell, as scripts/git-hooks/reference-transaction tells one (a
+// Threadbear thread's, or Claude Code's anywhere), where a repo's main
+// moves only by landing. Git run through this file runs no hooks, so that
+// hook never sees it: the tools built on it that an agent can run by hand
+// ask this themselves (runner/scripts/deploy-git.mjs run as a command,
+// scripts/merge-prepared.mjs, format-replay.ts's own command), or one
+// `node runner/scripts/deploy-git.mjs . merge --ff-only thread/x` in main's
+// checkout moves main past the check and the queue (Codex's review of the
+// hooks, 10 Dec 2026). Not the runner: tb land is the landing.
+export function movesMainByHand(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.THREADBEAR_THREAD_ID || env.CLAUDECODE) && env.THREADBEAR_MOVE_MAIN !== '1';
+}
+export const NOT_ON_MAIN = `Not done: this checkout is on main, and this repo's main moves only by landing, never by hand.
+
+  Run this on a branch in a worktree of your own (./borrow-worktree.sh
+  prints one), then \`tb land\` there (runner/bin/tb if tb isn't found), in
+  the background with a long timeout.
+
+More: docs/thread-worktrees.md, "A hand move of main is refused".`;
 
 // A listing never fetches or runs a hook. A folder's .git can also say
 // it's a partial clone with objects missing (a sparse index whose tree
@@ -228,9 +248,12 @@ const LOCAL_KEYS = [
 // in the commands untrustedGit runs goes through too, unless its name says
 // it names a program or moves a transfer. Any other section still fails
 // closed (pager.*, sendemail.*, web.*, a tool's own section). GitButler's
-// section is the exception: git itself never reads gitbutler.*, and GitButler
-// keeps its project's target metadata there in every repo it manages.
-const PASSIVE_SECTIONS = /^(advice|am|apply|blame|branch|checkout|color|column|commit|core|diff|feature|fetch|format|gc|gitbutler|gui|help|i18n|index|init|interactive|lfs|log|maintenance|merge|notes|pack|pretty|pull|push|rebase|remote|repack|rerere|status|submodule|tag|transfer|user|worktree)\./;
+// and CodeRabbit's sections are exceptions: git itself never reads gitbutler.*
+// or coderabbit.*, GitButler keeps its project target metadata there, and
+// CodeRabbit's CLI stores its base branch in each repo it reviews. Nor
+// threadbear.*: this repo's pre-push hook reads threadbear.pushMainByHand,
+// a fork's switch for pushing main by hand (scripts/git-hooks/pre-push).
+const PASSIVE_SECTIONS = /^(advice|am|apply|blame|branch|checkout|coderabbit|color|column|commit|core|diff|feature|fetch|format|gc|gitbutler|gui|help|i18n|index|init|interactive|lfs|log|maintenance|merge|notes|pack|pretty|pull|push|rebase|remote|repack|rerere|status|submodule|tag|threadbear|transfer|user|worktree)\./;
 const NAMES_A_PROGRAM = /(command|cmd|program|helper|hook|proxy|exec|vcs|bundleuri|filter)$/;
 function localKeyOk(key: string): boolean {
   // A merge driver's recursive one picks another way to merge (binary,
@@ -905,7 +928,7 @@ function fileBytes(file: string, own = false, cap = SNAPSHOT_CAP): Buffer | unde
     fs.closeSync(fd);
   }
 }
-export function snapshotGit(common: string, worktrees = false): Snapshot {
+function snapshotGit(common: string, worktrees = false): Snapshot {
   const dir = fs.mkdtempSync(path.join(snapshotRoot(), 'git-'));
   try {
     const realCommon = fs.realpathSync(common);
@@ -1757,7 +1780,9 @@ export function verifyGitObjectsSync(dir: string, roots: readonly string[] = ['H
 
 // A byte read used as executable formatter configuration must prove its
 // complete commit/tree path, not just trust cat-file's object filename.
-export async function verifiedGitBlob(dir: string, spec: string): Promise<Buffer | undefined> {
+// `strict`: a path the verified tree lists whose object can't be read throws,
+// rather than reading as absent (a deleted blob mustn't pass for no file).
+export async function verifiedGitBlob(dir: string, spec: string, opts: { strict?: boolean } = {}): Promise<Buffer | undefined> {
   const colon = spec.indexOf(':');
   if (colon < 1) throw new Error('A verified blob needs an object and path.');
   const parts = spec.slice(colon + 1).split('/');
@@ -1797,9 +1822,12 @@ export async function verifiedGitBlob(dir: string, spec: string): Promise<Buffer
     }
     if (!found) return undefined;
     id = found.id;
-    if (index === parts.length - 1) return found.dir ? undefined : read('blob', id);
-    if (!found.dir) return undefined;
-    tree = await read('tree', id);
+    if (index === parts.length - 1 && found.dir) return undefined;
+    if (index < parts.length - 1 && !found.dir) return undefined;
+    const data = await read(found.dir ? 'tree' : 'blob', id);
+    if (!data && opts.strict) throw new Error(`${spec} is listed but its object ${id} can't be read.`);
+    if (index === parts.length - 1) return data;
+    tree = data;
   }
   return undefined;
 }
